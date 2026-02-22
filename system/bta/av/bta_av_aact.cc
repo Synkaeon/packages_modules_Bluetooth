@@ -26,6 +26,7 @@
 
 #define LOG_TAG "bluetooth-a2dp"
 
+#include <base/functional/bind.h>
 #include <bluetooth/log.h>
 #include <bluetooth/metrics/bluetooth_event.h>
 #include <bluetooth/storage/btif_config.h>
@@ -79,6 +80,7 @@
 #include "stack/include/btm_status.h"
 #include "stack/include/hci_error_code.h"
 #include "stack/include/hcidefs.h"
+#include "stack/include/l2cap_av_interface.h"
 #include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cap_types.h"
 #include "stack/include/sdpdefs.h"
@@ -3067,6 +3069,13 @@ void bta_av_open_at_inc(tBTA_AV_SCB* p_scb, tBTA_AV_DATA* p_data) {
   }
 }
 
+// Default A2DP MTK offload coex opcode
+constexpr uint8_t kA2dpCoexOpcodeDefault = 0xA0;
+static uint8_t bta_av_get_coex_opcode(void) {
+  return bluetooth::os::GetSystemPropertyUint32("persist.bluetooth.a2dp_offload.coex_opcode",
+            kA2dpCoexOpcodeDefault);
+}
+
 static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   tBTA_AV value{0};
   uint8_t sub_opcode = 0;
@@ -3085,6 +3094,11 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
       case VS_HCI_A2DP_OFFLOAD_STOP:
       case VS_HCI_A2DP_OFFLOAD_STOP_V2:
         log::debug("VS_HCI_STOP_A2DP_MEDIA successful");
+        l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
+          if (!success) {
+            log::error("failed resetting coex buffer cap");
+          }
+        }));
         break;
       case VS_HCI_A2DP_OFFLOAD_START:
       case VS_HCI_A2DP_OFFLOAD_START_V2:
@@ -3103,6 +3117,16 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   } else {
     log::error("Offload failed for subopcode= {}, offload_start_pending_hndl={}", sub_opcode,
                bta_av_cb.offload_start_pending_hndl);
+    if (sub_opcode == bta_av_get_coex_opcode()) {
+      return;
+    }
+    if (sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP || sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP_V2) {
+      l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
+        if (!success) {
+          log::error("failed resetting coex buffer cap");
+        }
+      }));
+    }
     if (com_android_bluetooth_flags_a2dp_ack_start_failure_during_suspend()) {
       if (sub_opcode == VS_HCI_A2DP_OFFLOAD_START || sub_opcode == VS_HCI_A2DP_OFFLOAD_START_V2 ||
           (sub_opcode == 0 && bta_av_cb.offload_start_pending_hndl != BTA_AV_INVALID_HANDLE)) {
@@ -3119,8 +3143,13 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   }
 }
 
+// Number of ACL buffers reserved for A2DP offload coex
+static uint8_t bta_av_get_coex_buffer_count(void) {
+  return bluetooth::os::GetSystemPropertyUint32("persist.bluetooth.a2dp_offload.coex_buf_count", 0);
+}
+
 static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* offload_start) {
-  uint8_t param[sizeof(tBT_A2DP_OFFLOAD)];
+  uint8_t* param = reinterpret_cast<uint8_t*>(osi_malloc(sizeof(tBT_A2DP_OFFLOAD)));
   log::debug("");
 
   uint8_t* p_param = param;
@@ -3146,8 +3175,21 @@ static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* of
           offload_start->codec_type, offload_start->sample_rate, offload_start->bits_per_sample,
           offload_start->ch_mode, offload_start->encoded_audio_bitrate, offload_start->acl_hdl,
           offload_start->l2c_rcid, offload_start->mtu);
-  get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, p_param - param,
-                                                              param, offload_vendor_callback);
+  uint8_t coex_buf_count = bta_av_get_coex_buffer_count();
+  l2c_link_set_br_coex_buf_cap(coex_buf_count, base::BindOnce([](uint8_t* param, uint8_t* p_param,
+                                                                 uint8_t coex_buf_count, bool success) {
+    if (!success) {
+      log::error("failed setting coex buffer cap");
+    }
+    if (coex_buf_count > 0) {
+      uint8_t mtk_param[] = {bta_av_get_coex_opcode(), coex_buf_count};
+      get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, sizeof(mtk_param),
+                                                                  mtk_param, offload_vendor_callback);
+    }
+    get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, p_param - param,
+                                                                param, offload_vendor_callback);
+    osi_free(param);
+  }, param, p_param, coex_buf_count));
 }
 
 static void bta_av_vendor_offload_start_v2(tBTA_AV_SCB* p_scb, A2dpCodecConfigExt* offload_codec) {
