@@ -1653,7 +1653,7 @@ void bta_ag_sco_conn_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */,
     bta_ag_stream_suspended();
 
     /* if av got suspended by this call, let it resume. */
-    /* In case call stays alive regardless of sco, av should not be affected. */
+    /* During setup or an ongoing call, release AV once SCO is idle after a local reroute. */
     if (((p_scb->call_ind == BTA_AG_CALL_INACTIVE) &&
          (p_scb->callsetup_ind == BTA_AG_CALLSETUP_NONE)) ||
         (p_scb->post_sco == BTA_AG_POST_SCO_CALL_END)) {
@@ -1665,6 +1665,12 @@ void bta_ag_sco_conn_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */,
       if (!exist_other_scb) {
         bta_sys_sco_unuse(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
       }
+    } else if (p_scb->svc_conn && p_scb->post_sco != BTA_AG_POST_SCO_CALL_END_INCALL &&
+               bta_ag_cb.sco.state == BTA_AG_SCO_LISTEN_ST &&
+               get_btm_client_interface().sco.BTM_GetNumScoLinks() == 0) {
+      // A local call route no longer needs SCO. A transfer can still be negotiating
+      // a codec with zero controller links, so wait for the listening state.
+      bta_sys_sco_unuse(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
     }
 
     /* call app callback */

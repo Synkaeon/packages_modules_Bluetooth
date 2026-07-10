@@ -482,6 +482,34 @@ TEST_F(BtaAgScoTest, ag_sco_shutdown) {
   ASSERT_EQ(bta_ag_cb.sco.p_curr_scb, nullptr);
 }
 
+TEST_F(BtaAgScoTest, call_or_setup_releases_av_only_after_last_sco_closes) {
+  auto* scb = &bta_ag_cb.scb[0];
+  scb->peer_addr = addr;
+  scb->svc_conn = true;
+  scb->call_ind = BTA_AG_CALL_ACTIVE;
+  bta_clear_active_device();
+  bta_sys_sco_register([](tBTA_SYS_CONN_STATUS, uint8_t links, uint8_t, const RawAddress&) {
+    EXPECT_EQ(0, links);
+  });
+  // With another link only the guard runs. With none, unuse rechecks the count.
+  EXPECT_CALL(btm_client_interface_, BTM_GetNumScoLinks())
+          .WillOnce(Return(1))
+          .WillOnce(Return(0))
+          .WillOnce(Return(0))
+          .WillOnce(Return(0))
+          .WillOnce(Return(0));
+  for (int i = 0; i < 3; ++i) {
+    if (i == 2) {
+      scb->call_ind = BTA_AG_CALL_INACTIVE;
+      scb->callsetup_ind = BTA_AG_CALLSETUP_INCOMING;
+    }
+    bta_ag_cb.sco.state = BTA_AG_SCO_CLOSING_ST;
+    bta_ag_cb.sco.p_curr_scb = scb;
+    bta_ag_sco_conn_close(scb, tBTA_AG_DATA::kEmpty);
+  }
+  bta_sys_sco_register(nullptr);
+}
+
 TEST_F(BtaAgScoTest, ag_sco_close_during_codec_negotiation_releases_sco_use) {
   tBTA_AG_SCB* p_scb = &bta_ag_cb.scb[0];
   p_scb->app_id = 0;
