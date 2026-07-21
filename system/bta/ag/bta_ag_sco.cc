@@ -1461,11 +1461,16 @@ void bta_ag_sco_close(tBTA_AG_SCB* p_scb, const tBTA_AG_DATA& /* data */) {
       (com_android_bluetooth_flags_hfp_aidl_suspend_pending_ack() &&
        bta_ag_cb.sco.state == BTA_AG_SCO_LISTEN_ST)) {
     log::verbose("bta_ag_sco_close: sco_inx = {}", p_scb->sco_idx);
+    const bool was_negotiating = bta_ag_sco_is_codec_negotiating(p_scb);
     if (bta_ag_cb.sco.state == BTA_AG_SCO_CODEC_ST) {
       alarm_cancel(p_scb->codec_negotiation_timer);
       bluetooth::metrics::LogMetricHfpCodecNegotiationCancel(p_scb->peer_addr);
     }
     bta_ag_sco_event(p_scb, BTA_AG_SCO_CLOSE_E);
+    if (was_negotiating) {
+      /* call app callback to notify HeadsetStateMachine exits AudioConnecting */
+      bta_ag_cback_sco(p_scb, BTA_AG_AUDIO_CLOSE_EVT);
+    }
   }
 }
 

@@ -161,6 +161,7 @@ protected:
     mock_encode_ = std::make_unique<MockEncode>();
     mock_offload_ = std::make_unique<MockOffload>();
     set_mock_btm_client_interface(&btm_client_interface_);
+    bta_ag_cb.p_cback = [](tBTA_AG_EVT /* event */, tBTA_AG* /* p_data */) {};
   }
 
   void TearDown() override {
