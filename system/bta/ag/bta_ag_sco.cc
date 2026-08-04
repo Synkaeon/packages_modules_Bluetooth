@@ -901,9 +901,21 @@ static void bta_ag_sco_event(tBTA_AG_SCB* p_scb, uint8_t event) {
           if (p_scb == p_sco->p_curr_scb ||
               (com_android_bluetooth_flags_hfp_aidl_suspend_pending_ack() &&
                p_sco->p_curr_scb == nullptr)) {
+            const bool was_current = (p_scb == p_sco->p_curr_scb);
             /* sco open is not started yet. just go back to listening */
             p_sco->state = BTA_AG_SCO_LISTEN_ST;
             p_sco->p_curr_scb = nullptr;
+            /* The earlier bta_sys_sco_use() (e.g. from bta_ag_hfp_result()
+             * handling BTA_AG_IN_CALL_RES) is otherwise never balanced on this
+             * path, since the SCO HCI connection was never established here.
+             * Without this, BTA_AV's sco_occupied stays stuck at true and
+             * blocks every future A2DP start. Keep it while a call stays alive
+             * regardless of sco, as bta_ag_sco_conn_close() does. */
+            if (was_current && ((p_scb->call_ind == BTA_AG_CALL_INACTIVE &&
+                                 p_scb->callsetup_ind == BTA_AG_CALLSETUP_NONE) ||
+                                p_scb->post_sco == BTA_AG_POST_SCO_CALL_END)) {
+              bta_sys_sco_unuse(BTA_ID_AG, p_scb->app_id, p_scb->peer_addr);
+            }
             if (com_android_bluetooth_flags_hfp_aidl_suspend_pending_ack()) {
               bta_ag_create_sco(p_scb, false);
               bta_ag_stream_suspended();
