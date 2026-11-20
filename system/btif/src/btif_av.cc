@@ -62,7 +62,9 @@
 #include "common/state_machine.h"
 #include "device/include/device_iot_config.h"
 #include "hardware/bt_av.h"
+#include "hci/controller.h"
 #include "include/hardware/bt_rc.h"
+#include "main/shim/entry.h"
 #include "osi/include/alarm.h"
 #include "osi/include/allocator.h"
 #include "stack/include/a2dp_codec_api.h"
@@ -1234,13 +1236,28 @@ void BtifAvSource::Init(btav_source_callbacks_t* callbacks, int max_connected_au
   bool offload_v2_supported = vsc_cb.version_supported >= 0x0104 && vsc_cb.a2dp_offload_v2_support;
   log::info("offload_v2_supported={}", offload_v2_supported);
 
+  std::vector<btav_a2dp_codec_config_t> preference = offloading_preference;
+  std::erase_if(preference, [](const btav_a2dp_codec_config_t& config) {
+    return config.codec_type == BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE;
+  });
+  if (a2dp_offload_enabled && !offload_v2_supported &&
+      bluetooth::shim::GetController()
+              ->GetVendorCapabilities()
+              .aptx_adaptive_source_offload_support_) {
+    // The controller reports that it can start this codec with its legacy
+    // vendor command. The audio HAL has to list the codec as well.
+    btav_a2dp_codec_config_t aptx_adaptive = {};
+    aptx_adaptive.codec_type = BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE;
+    preference.push_back(aptx_adaptive);
+  }
+
   btav_a2dp_codec_sample_rate_t supported_pcm_sample_rates =
           com_android_bluetooth_flags_a2dp_get_supported_pcm_sample_rates()
                   ? bluetooth::audio::a2dp::get_supported_pcm_sample_rates()
                   : BTAV_A2DP_CODEC_SAMPLE_RATE_NONE;
 
   // The local codec capabilities depend on the encoder capabilities read here.
-  if (!btif_a2dp_source_init(a2dp_offload_enabled, offload_v2_supported, offloading_preference)) {
+  if (!btif_a2dp_source_init(a2dp_offload_enabled, offload_v2_supported, preference)) {
     complete_promise.set_value(BtifStatus(FAIL));
     return;
   }
