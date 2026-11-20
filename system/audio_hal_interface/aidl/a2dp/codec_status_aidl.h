@@ -35,6 +35,10 @@ bool UpdateOffloadingCapabilities(
 
 ::bluetooth::audio::a2dp::SbcOffloadCapabilities GetSbcOffloadCapabilities();
 
+/// Return true if the audio HAL offloads aptX Adaptive and it is part of the
+/// offloading preference set by UpdateOffloadingCapabilities.
+bool IsAptxAdaptiveOffloadEnabled();
+
 /// Return the pcm configuration to be used for the software encoding audio
 /// session with the Bluetooth Audio HAL. Returns false if the
 /// negotiated codec capabilities are not supported by the
