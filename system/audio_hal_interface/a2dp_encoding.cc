@@ -169,7 +169,12 @@ void set_audio_low_latency_mode_allowed(bool allowed) {
   }
 }
 
-bool is_aptx_adaptive_offload_enabled() { return false; }
+bool is_aptx_adaptive_offload_enabled() {
+  if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::AIDL) {
+    return aidl::a2dp::is_aptx_adaptive_offload_enabled();
+  }
+  return false;
+}
 
 namespace provider {
 

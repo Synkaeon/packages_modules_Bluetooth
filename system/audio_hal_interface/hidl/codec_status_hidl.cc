@@ -511,6 +511,7 @@ bool UpdateOffloadingCapabilities(
         log::warn("Ignore source codec_type={}, not supported", preference.codec_type);
         break;
       case BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS:
+      case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
         log::warn("Ignore source codec_type={}, not supported on HIDL", preference.codec_type);
         break;
       case BTAV_A2DP_CODEC_INDEX_SINK_SBC:
