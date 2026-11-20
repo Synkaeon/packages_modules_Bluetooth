@@ -93,6 +93,8 @@ void ack_stream_suspended(Status /*ack*/) {}
 size_t read(uint8_t* /*p_buf*/, uint32_t /*len*/) { return 0; }
 void flush_source() {}
 
+bool is_aptx_adaptive_offload_enabled() { return false; }
+
 namespace provider {
 
 std::optional<a2dp_configuration> get_a2dp_configuration(

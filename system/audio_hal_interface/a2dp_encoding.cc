@@ -171,6 +171,8 @@ void set_audio_low_latency_mode_allowed(bool allowed) {
   }
 }
 
+bool is_aptx_adaptive_offload_enabled() { return false; }
+
 namespace provider {
 
 // Query the codec selection fromt the audio HAL.

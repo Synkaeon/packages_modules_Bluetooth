@@ -155,6 +155,9 @@ struct SbcOffloadCapabilities {
 
 SbcOffloadCapabilities get_sbc_offload_capabilities();
 
+// True when the audio HAL offloads aptX Adaptive for the current controller.
+bool is_aptx_adaptive_offload_enabled();
+
 // Definitions for A2DP hardware offload codec extensibility.
 namespace provider {
 
