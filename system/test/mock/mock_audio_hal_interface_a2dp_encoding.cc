@@ -48,6 +48,7 @@ struct get_a2dp_configuration get_a2dp_configuration;
 struct init init;
 struct init_decoder init_decoder;
 
+struct is_aptx_adaptive_offload_enabled is_aptx_adaptive_offload_enabled;
 struct parse_a2dp_configuration parse_a2dp_configuration;
 struct read read;
 struct set_audio_low_latency_mode_allowed set_audio_low_latency_mode_allowed;
@@ -68,6 +69,7 @@ std::optional<a2dp_configuration> get_a2dp_configuration::return_value = std::nu
 bool init::return_value = false;
 bool init_decoder::return_value = false;
 
+bool is_aptx_adaptive_offload_enabled::return_value = false;
 tA2DP_STATUS parse_a2dp_configuration::return_value = A2DP_SUCCESS;
 size_t read::return_value = 0;
 SetupCodecStatus setup_codec::return_value = SetupCodecStatus::FAILURE;
@@ -119,6 +121,10 @@ bool init_decoder(bluetooth::audio::a2dp::StreamCallbacks const* stream_callback
 }
 SbcOffloadCapabilities get_sbc_offload_capabilities() { return {}; }
 
+bool is_aptx_adaptive_offload_enabled() {
+  inc_func_call_count(__func__);
+  return test::mock::audio_hal_interface_a2dp_encoding::is_aptx_adaptive_offload_enabled();
+}
 tA2DP_STATUS provider::parse_a2dp_configuration(::bluetooth::a2dp::CodecId codec_id,
                                                 const uint8_t* codec_info,
                                                 btav_a2dp_codec_config_t* codec_parameters,

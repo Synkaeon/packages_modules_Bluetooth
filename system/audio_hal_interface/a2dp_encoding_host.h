@@ -54,6 +54,8 @@ struct PresentationPosition {
 // Invoked by audio server to check audio presentation position periodically.
 PresentationPosition GetPresentationPosition();
 
+bool is_aptx_adaptive_offload_enabled();
+
 }  // namespace a2dp
 }  // namespace audio
 }  // namespace bluetooth
