@@ -1850,6 +1850,7 @@ cc_test {
             sanitize: {
                 address: false, // TODO(b/481480264) - Mts can't run with asan
             },
+            shared_libs: ["libstatssocket"],
         },
     },
     sanitize: {

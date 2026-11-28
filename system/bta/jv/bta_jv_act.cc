@@ -1702,11 +1702,11 @@ void bta_jv_rfcomm_connect(tBTA_SEC sec_mask, uint8_t remote_scn, const RawAddre
   }
 
   p_cback(BTA_JV_RFCOMM_CL_INIT_EVT, &bta_jv, rfcomm_slot_id);
-  if (bta_jv.rfc_cl_init.status == tBTA_JV_STATUS::FAILURE) {
-    if (handle) {
-      if (RFCOMM_RemoveConnection(handle) != PORT_SUCCESS) {
-        log::warn("Unable to remove RFCOMM connection port_handle:{}", handle);
-      }
+  // On PORT_ALREADY_OPENED, the returned handle belongs to the existing socket.
+  if (bta_jv.rfc_cl_init.status == tBTA_JV_STATUS::FAILURE && port_status == PORT_SUCCESS &&
+      handle) {
+    if (RFCOMM_RemoveConnection(handle) != PORT_SUCCESS) {
+      log::warn("Unable to remove RFCOMM connection port_handle:{}", handle);
     }
   }
 }

@@ -19,6 +19,7 @@
 #include <com_android_bluetooth_flags.h>
 #include <gtest/gtest.h>
 
+#include <functional>
 #include <memory>
 
 #include "bta/jv/bta_jv_int.h"
@@ -123,6 +124,29 @@ protected:
     BtaJvMockAndFakeTest::TearDown();
   }
 };
+
+TEST_F(BtaJvTest, duplicate_rfcomm_connection_leaves_existing_port_open) {
+  RFCOMM_CreateConnectionWithSecurity_Fn =
+          [](uint16_t, uint8_t, bool, uint16_t, const RawAddress&, uint8_t* handle,
+             tPORT_MGMT_CALLBACK*, uint16_t, RfcommCfgInfo) {
+            *handle = 20;
+            return PORT_ALREADY_OPENED;
+          };
+
+  bta_jv_rfcomm_connect(
+          0, 27, kRawAddress,
+          [](tBTA_JV_EVT event, tBTA_JV* data, uint32_t slot_id) -> uint32_t {
+            EXPECT_EQ(BTA_JV_RFCOMM_CL_INIT_EVT, event);
+            EXPECT_EQ(tBTA_JV_STATUS::FAILURE, data->rfc_cl_init.status);
+            EXPECT_EQ(kSlotId, slot_id);
+            return 0;
+          },
+          kSlotId, RfcommCfgInfo{}, 0, 0);
+
+  RFCOMM_CreateConnectionWithSecurity_Fn = {};
+  EXPECT_EQ(1, get_func_call_count("RFCOMM_CreateConnectionWithSecurity"));
+  EXPECT_EQ(0, get_func_call_count("RFCOMM_RemoveConnection"));
+}
 
 TEST_F(BtaJvTest, bta_jv_start_discovery_cback__no_callback) {
   bta_jv_enable(nullptr);
