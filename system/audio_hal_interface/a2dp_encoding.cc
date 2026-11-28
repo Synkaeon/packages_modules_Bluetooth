@@ -120,12 +120,14 @@ void end_session() {
   }
 }
 
-void ack_stream_started(Status status) {
+void ack_stream_started(Status status, const StreamStartRequest* request) {
   if (HalVersionManager::GetHalTransport() == BluetoothAudioHalTransport::HIDL) {
-    hidl::a2dp::ack_stream_started(status);
+    if (request == nullptr) {
+      hidl::a2dp::ack_stream_started(status);
+    }
     return;
   }
-  aidl::a2dp::ack_stream_started(status);
+  aidl::a2dp::ack_stream_started(status, request);
 }
 
 void ack_stream_suspended(Status status) {

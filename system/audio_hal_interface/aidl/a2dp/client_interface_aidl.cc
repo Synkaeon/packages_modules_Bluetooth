@@ -562,6 +562,9 @@ void BluetoothAudioClientInterface::FlushAudioData() {
 void BluetoothAudioClientInterface::RenewAudioProviderAndSession() {
   // NOTE: must be invoked on the same thread where this
   // BluetoothAudioClientInterface is running
+  if (transport_->GetSessionType() == SessionType::A2DP_SOFTWARE_ENCODING_DATAPATH) {
+    transport_->ResetPendingCmd();
+  }
   FetchAudioProvider();
 
   if (session_started_) {

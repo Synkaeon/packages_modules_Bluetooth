@@ -243,6 +243,11 @@ void btif_av_stream_start_with_latency(bool use_latency_mode) {
   inc_func_call_count(__func__);
   test::mock::btif_av::btif_av_stream_start_with_latency(use_latency_mode);
 }
+bool btif_av_stream_start_when_ready(
+        const bluetooth::audio::a2dp::StreamStartRequest& /* request */) {
+  inc_func_call_count(__func__);
+  return true;
+}
 bool btif_av_stream_started_ready(const A2dpType local_a2dp_type) {
   inc_func_call_count(__func__);
   return test::mock::btif_av::btif_av_stream_started_ready(local_a2dp_type);

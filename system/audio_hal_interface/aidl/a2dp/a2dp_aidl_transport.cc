@@ -70,16 +70,32 @@ Status A2dpTransport::StartRequest(bool is_low_latency) {
     return Status::PENDING;
   }
 
-  // Check if a different request is ongoing.
-  if (a2dp_pending_cmd_ != A2DP_CTRL_CMD_NONE) {
+  // A replacement software output can request start while the old output stops.
+  // Its start is serialized with the stop on the Bluetooth main thread.
+  const bool software_output = session_type_ == SessionType::A2DP_SOFTWARE_ENCODING_DATAPATH;
+  const bool replaces_stop = software_output && a2dp_pending_cmd_ == A2DP_CTRL_CMD_STOP;
+  if (a2dp_pending_cmd_ != A2DP_CTRL_CMD_NONE && !replaces_stop) {
     log::warn("unable to start stream: busy with pending command {}", a2dp_pending_cmd_);
     return Status::FAILURE;
   }
 
   log::info("is_low_latency={}", is_low_latency);
 
-  auto status = stream_callbacks_->StartStream(is_low_latency);
-  a2dp_pending_cmd_ = status == Status::PENDING ? A2DP_CTRL_CMD_START : A2DP_CTRL_CMD_NONE;
+  if (software_output) {
+    software_start_ = std::make_shared<std::atomic_bool>(true);
+  }
+  const auto status =
+          software_output
+                  ? stream_callbacks_->StartStreamWhenReady({is_low_latency, software_start_})
+                  : stream_callbacks_->StartStream(is_low_latency);
+  if (status == Status::PENDING) {
+    a2dp_pending_cmd_ = A2DP_CTRL_CMD_START;
+  } else {
+    CancelSoftwareStart();
+    if (!replaces_stop) {
+      a2dp_pending_cmd_ = A2DP_CTRL_CMD_NONE;
+    }
+  }
 
   return status;
 }
@@ -109,6 +125,7 @@ Status A2dpTransport::SuspendRequest() {
 
 void A2dpTransport::StopRequest() {
   std::lock_guard<std::mutex> lock(mutex_);
+  CancelSoftwareStart();
 
   log::info("");
 
@@ -147,7 +164,37 @@ tA2DP_CTRL_CMD A2dpTransport::GetPendingCmd() const {
 
 void A2dpTransport::ResetPendingCmd() {
   std::lock_guard<std::mutex> lock(mutex_);
+  CancelSoftwareStart();
   a2dp_pending_cmd_ = A2DP_CTRL_CMD_NONE;
+}
+
+bool A2dpTransport::ResetPendingCmdIf(tA2DP_CTRL_CMD command) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  if (a2dp_pending_cmd_ != command) {
+    return false;
+  }
+  CancelSoftwareStart();
+  a2dp_pending_cmd_ = A2DP_CTRL_CMD_NONE;
+  return true;
+}
+
+bool A2dpTransport::CompleteSoftwareStart(
+        const ::bluetooth::audio::a2dp::StreamStartRequest& request) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  // Stop and a replacement start can both run before the main thread acknowledges.
+  if (a2dp_pending_cmd_ != A2DP_CTRL_CMD_START || software_start_ != request.valid) {
+    return false;
+  }
+  CancelSoftwareStart();
+  a2dp_pending_cmd_ = A2DP_CTRL_CMD_NONE;
+  return true;
+}
+
+void A2dpTransport::CancelSoftwareStart() {
+  if (software_start_) {
+    software_start_->store(false);
+    software_start_.reset();
+  }
 }
 
 void A2dpTransport::ResetPresentationPosition() {

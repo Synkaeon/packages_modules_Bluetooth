@@ -16,8 +16,10 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <iomanip>
+#include <memory>
 #include <optional>
 #include <sstream>
 #include <vector>
@@ -43,6 +45,12 @@ enum class Status {
   RECONFIGURATION,
 };
 
+struct StreamStartRequest {
+  bool low_latency;
+  // A stop or session end invalidates this request before BT main handles it.
+  std::shared_ptr<std::atomic_bool> valid;
+};
+
 /// Loosely copied after the definition from the Bluetooth Audio interface:
 /// audio/aidl/android/hardware/bluetooth/audio/IBluetoothAudioPort.aidl
 ///
@@ -57,6 +65,9 @@ public:
   virtual Status StartStream([[maybe_unused]] bool low_latency) const {
     log::error("unimplemented");
     return Status::FAILURE;
+  }
+  virtual Status StartStreamWhenReady(const StreamStartRequest& request) const {
+    return StartStream(request.low_latency);
   }
   virtual Status SuspendStream() const {
     log::error("unimplemented");
@@ -122,7 +133,7 @@ void set_audio_low_latency_mode_allowed(bool allowed);
 // StreamStarted, StreamSuspended
 void start_session();
 void end_session();
-void ack_stream_started(Status status);
+void ack_stream_started(Status status, const StreamStartRequest* request = nullptr);
 void ack_stream_suspended(Status status);
 
 // Read from the FMQ of BluetoothAudio HAL

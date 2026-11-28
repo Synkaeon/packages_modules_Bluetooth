@@ -62,7 +62,8 @@ void cleanup();
  ***/
 void start_session();
 void end_session();
-void ack_stream_started(::bluetooth::audio::a2dp::Status status);
+void ack_stream_started(::bluetooth::audio::a2dp::Status status,
+                        const ::bluetooth::audio::a2dp::StreamStartRequest* request);
 void ack_stream_suspended(::bluetooth::audio::a2dp::Status status);
 
 /***

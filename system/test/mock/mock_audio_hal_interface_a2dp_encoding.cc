@@ -79,7 +79,7 @@ SetupCodecStatus setup_codec::return_value = SetupCodecStatus::FAILURE;
 namespace bluetooth::audio::a2dp {
 
 // Mocked functions, if any
-void ack_stream_started(Status status) {
+void ack_stream_started(Status status, const StreamStartRequest* /*request*/) {
   inc_func_call_count(__func__);
   test::mock::audio_hal_interface_a2dp_encoding::ack_stream_started(status);
 }

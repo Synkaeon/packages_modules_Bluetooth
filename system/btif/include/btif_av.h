@@ -49,6 +49,10 @@ enum class A2dpTransitionStatus : bool {
   kSuccess = true,
 };
 
+namespace bluetooth::audio::a2dp {
+struct StreamStartRequest;
+}
+
 /** Callback for connection state change.
  *  state will have one of the values from btav_connection_state_t
  */
@@ -175,6 +179,9 @@ void btif_av_stream_start(const A2dpType local_a2dp_type);
  * Start streaming with latency setting.
  */
 void btif_av_stream_start_with_latency(bool use_latency_mode);
+
+/** Queue a software source start and wait for any local suspend to complete. */
+bool btif_av_stream_start_when_ready(const bluetooth::audio::a2dp::StreamStartRequest& request);
 
 /**
  * Stop streaming.

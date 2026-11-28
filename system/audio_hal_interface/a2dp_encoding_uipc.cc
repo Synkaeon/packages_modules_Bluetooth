@@ -301,7 +301,7 @@ void end_session() {
 
 void set_audio_low_latency_mode_allowed(bool /*allowed*/) {}
 
-void ack_stream_started(Status /*ack*/) {
+void ack_stream_started(Status /*ack*/, const StreamStartRequest* /*request*/) {
   a2dp_pending_cmd_ = A2DP_CTRL_CMD_NONE;
   // TODO: Notify server
 }

@@ -88,7 +88,7 @@ SetupCodecStatus setup_codec(const ahal_codec_configuration& /* config */) {
 void start_session() {}
 void end_session() {}
 void set_audio_low_latency_mode_allowed(bool /*allowed*/) {}
-void ack_stream_started(Status /*ack*/) {}
+void ack_stream_started(Status /*ack*/, const StreamStartRequest* /*request*/) {}
 void ack_stream_suspended(Status /*ack*/) {}
 size_t read(uint8_t* /*p_buf*/, uint32_t /*len*/) { return 0; }
 void flush_source() {}

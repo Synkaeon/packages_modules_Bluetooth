@@ -81,6 +81,8 @@ public:
   tA2DP_CTRL_CMD GetPendingCmd() const;
 
   void ResetPendingCmd();
+  bool ResetPendingCmdIf(tA2DP_CTRL_CMD command);
+  bool CompleteSoftwareStart(const ::bluetooth::audio::a2dp::StreamStartRequest& request);
 
   void ResetPresentationPosition();
 
@@ -90,10 +92,13 @@ public:
   void SetRemoteDelay(uint16_t delay_report);
 
 private:
+  void CancelSoftwareStart();
+
   const SessionType session_type_;
   AudioConfiguration audio_config_{};
   tA2DP_CTRL_CMD a2dp_pending_cmd_{A2DP_CTRL_CMD_NONE};
   mutable std::mutex mutex_;
+  std::shared_ptr<std::atomic_bool> software_start_;
   uint16_t remote_delay_report_{0};
   uint64_t total_bytes_read_{0};
   timespec data_position_{};

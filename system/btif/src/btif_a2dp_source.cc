@@ -341,6 +341,11 @@ static void btif_a2dp_source_accumulate_stats(BtifMediaStats* src, BtifMediaStat
 
 class A2dpStreamCallbacks : public bluetooth::audio::a2dp::StreamCallbacks {
 public:
+  Status StartStreamWhenReady(
+          const bluetooth::audio::a2dp::StreamStartRequest& request) const override {
+    return btif_av_stream_start_when_ready(request) ? Status::PENDING : Status::FAILURE;
+  }
+
   Status StartStream(bool low_latency) const override {
     // Check if a phone call is currently active.
     if (!bluetooth::headset::IsCallIdle()) {

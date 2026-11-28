@@ -43,6 +43,14 @@ public:
               (btav_a2dp_codec_audio_context_t /*audio_context*/),
               (const));
   // clang-format on
+
+  Status StartStreamWhenReady(
+          const bluetooth::audio::a2dp::StreamStartRequest& request) const override {
+    software_start = request.valid;
+    return StartStream(request.low_latency);
+  }
+
+  mutable std::shared_ptr<std::atomic_bool> software_start;
 };
 
 class A2dpAidlTransportTest : public Test {
@@ -122,6 +130,55 @@ TEST_F(A2dpAidlTransportTest, StartRequest_OtherPendingCommand) {
 
   ASSERT_EQ(software_transport_aidl->SuspendRequest(), Status::PENDING);
   ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::FAILURE);
+}
+
+TEST_F(A2dpAidlTransportTest, StartRequest_ReplacesStoppingSoftwareOutput) {
+  EXPECT_CALL(stream_callbacks_aidl, StopStream()).WillOnce(Return(Status::PENDING));
+  EXPECT_CALL(stream_callbacks_aidl, StartStream(Eq(false))).WillOnce(Return(Status::PENDING));
+
+  software_transport_aidl->StopRequest();
+  ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::PENDING);
+  EXPECT_FALSE(software_transport_aidl->ResetPendingCmdIf(
+          bluetooth::audio::aidl::a2dp::A2DP_CTRL_CMD_STOP));
+  EXPECT_EQ(software_transport_aidl->GetPendingCmd(),
+            bluetooth::audio::aidl::a2dp::A2DP_CTRL_CMD_START);
+  ASSERT_NE(stream_callbacks_aidl.software_start, nullptr);
+  EXPECT_TRUE(stream_callbacks_aidl.software_start->load());
+  ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::PENDING);
+
+  software_transport_aidl->ResetPendingCmd();
+  EXPECT_FALSE(stream_callbacks_aidl.software_start->load());
+}
+
+TEST_F(A2dpAidlTransportTest, StopRequest_CancelsDeferredSoftwareStart) {
+  EXPECT_CALL(stream_callbacks_aidl, StartStream(Eq(false))).WillOnce(Return(Status::PENDING));
+  EXPECT_CALL(stream_callbacks_aidl, StopStream()).WillOnce(Return(Status::SUCCESS));
+
+  ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::PENDING);
+  ASSERT_NE(stream_callbacks_aidl.software_start, nullptr);
+  ASSERT_TRUE(stream_callbacks_aidl.software_start->load());
+  software_transport_aidl->StopRequest();
+  EXPECT_FALSE(stream_callbacks_aidl.software_start->load());
+  EXPECT_EQ(software_transport_aidl->GetPendingCmd(),
+            bluetooth::audio::aidl::a2dp::A2DP_CTRL_CMD_NONE);
+}
+
+TEST_F(A2dpAidlTransportTest, StartAcknowledgement_DoesNotCompleteReplacementRequest) {
+  EXPECT_CALL(stream_callbacks_aidl, StartStream(Eq(false)))
+          .Times(2)
+          .WillRepeatedly(Return(Status::PENDING));
+  EXPECT_CALL(stream_callbacks_aidl, StopStream()).WillOnce(Return(Status::SUCCESS));
+
+  ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::PENDING);
+  const bluetooth::audio::a2dp::StreamStartRequest old{false, stream_callbacks_aidl.software_start};
+  software_transport_aidl->StopRequest();
+  ASSERT_EQ(software_transport_aidl->StartRequest(false), Status::PENDING);
+  const bluetooth::audio::a2dp::StreamStartRequest current{false,
+                                                           stream_callbacks_aidl.software_start};
+  EXPECT_FALSE(software_transport_aidl->CompleteSoftwareStart(old));
+  EXPECT_TRUE(current.valid->load());
+  EXPECT_TRUE(software_transport_aidl->CompleteSoftwareStart(current));
+  EXPECT_FALSE(current.valid->load());
 }
 
 TEST_F(A2dpAidlTransportTest, SuspendRequest_Success) {

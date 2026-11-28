@@ -73,6 +73,7 @@
 #include "stack/include/bt_hdr.h"
 #include "stack/include/bt_uuid16.h"
 #include "stack/include/btm_ble_api.h"
+#include "stack/include/btm_iso_api.h"
 #include "stack/include/btm_log_history.h"
 #include "stack/include/main_thread.h"
 
@@ -82,6 +83,7 @@
 
 using namespace bluetooth;
 using namespace std::chrono_literals;
+using bluetooth::audio::a2dp::StreamStartRequest;
 
 /*****************************************************************************
  *  Constants & Macros
@@ -211,6 +213,7 @@ public:
     void OnExit() override;
 
   private:
+    void FinishStop(bool success);
     BtifAvPeer& peer_;
   };
 
@@ -387,6 +390,11 @@ public:
   bool GetLowLatencyMode() const { return is_low_latency_mode_; }
   void SetLowLatencyMode(bool is_low_latency_mode) { is_low_latency_mode_ = is_low_latency_mode; }
 
+  void DeferStart(const StreamStartRequest& request) { deferred_start_ = request; }
+  std::optional<StreamStartRequest> TakeDeferredStart() {
+    return std::exchange(deferred_start_, std::nullopt);
+  }
+
   BtStatus SetReconfigureStreamData(btif_av_reconfig_req_t&& req) {
     if (reconfig_req_ != std::nullopt) {
       log::error("Reconfiguration already in progress");
@@ -417,6 +425,8 @@ private:
   bool mandatory_codec_preferred_ = false;
   bool use_latency_mode_ = false;
   bool is_low_latency_mode_ = false;
+  // Owned by the Bluetooth main thread.
+  std::optional<StreamStartRequest> deferred_start_;
   std::optional<btif_av_reconfig_req_t> reconfig_req_;
 };
 
@@ -545,6 +555,9 @@ public:
 
     if (peer_address.IsEmpty()) {
       log::info("peer address is empty, shutdown the Audio source");
+      if (active_peer != nullptr) {
+        active_peer->TakeDeferredStart();
+      }
       if (!bta_av_co_set_active_source_peer(peer_address)) {
         log::warn("unable to set active peer to empty in BtaAvCo");
       }
@@ -572,6 +585,9 @@ public:
                                           std::move(peer_ready_promise))) {
       // cannot set promise but need to be handled within restart_session
       return false;
+    }
+    if (active_peer != nullptr) {
+      active_peer->TakeDeferredStart();
     }
     active_peer_ = peer_address;
     return true;
@@ -981,6 +997,39 @@ static void btif_av_source_set_optional_codecs_enabled_delayed(
 static bool btif_av_codec_follows_audio_context() {
   A2dpCodecConfig* current_codec = bta_av_get_a2dp_current_codec();
   return current_codec != nullptr && current_codec->isHardwareProviderCodec();
+}
+
+static void start_source_stream_when_ready(BtifAvPeer& peer, const StreamStartRequest& request) {
+  using bluetooth::audio::a2dp::Status;
+  if (!peer.IsActivePeer() || !request.valid->load()) {
+    return;
+  }
+
+  const int state = peer.StateMachine().StateId();
+  if (!stack_is_running() || !bluetooth::headset::IsCallIdle() ||
+      hci::IsoManager::GetInstance()->GetNumberOfActiveIso() > 0 ||
+      peer.CheckFlags(BtifAvPeer::kFlagRemoteSuspended | BtifAvPeer::kFlagStopping) ||
+      (state != BtifAvStateMachine::kStateStarted && state != BtifAvStateMachine::kStateOpened)) {
+    bluetooth::audio::a2dp::ack_stream_started(Status::FAILURE, &request);
+    return;
+  }
+
+  if (state == BtifAvStateMachine::kStateStarted) {
+    if (peer.CheckFlags(BtifAvPeer::kFlagSuspending)) {
+      log::info("Deferring source start until local suspend completes");
+      peer.DeferStart(request);
+    } else {
+      bluetooth::audio::a2dp::ack_stream_started(Status::SUCCESS, &request);
+    }
+    return;
+  }
+
+  if (!request.valid->exchange(false)) {
+    return;
+  }
+  btif_av_source_set_low_latency_codec_handler_delayed(request.low_latency);
+  btif_av_start_stream_req_t start{.use_latency_mode = request.low_latency};
+  peer.StateMachine().ProcessEvent(tBTA_AV_EVT::START_STREAM_REQ, &start);
 }
 
 const RawAddress& btif_av_find_by_handle(tBTA_AV_HNDL bta_handle) {
@@ -2684,6 +2733,27 @@ void BtifAvStateMachine::StateStarted::OnExit() {
   } else {
     peer_.ClearFlags(BtifAvPeer::kFlagPendingOffloadStart);
   }
+  const auto deferred_start = peer_.TakeDeferredStart();
+  if (deferred_start && peer_.IsActivePeer()) {
+    bluetooth::audio::a2dp::ack_stream_started(bluetooth::audio::a2dp::Status::FAILURE,
+                                               &*deferred_start);
+  }
+}
+
+void BtifAvStateMachine::StateStarted::FinishStop(bool success) {
+  const auto deferred_start = peer_.TakeDeferredStart();
+  if (success) {
+    peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateOpened);
+  }
+  if (!deferred_start.has_value() || !peer_.IsActivePeer()) {
+    return;
+  }
+  if (success) {
+    start_source_stream_when_ready(peer_, *deferred_start);
+  } else {
+    bluetooth::audio::a2dp::ack_stream_started(bluetooth::audio::a2dp::Status::FAILURE,
+                                               &*deferred_start);
+  }
 }
 
 bool BtifAvStateMachine::StateStarted::ProcessEvent(tBTA_AV_EVT event, void* p_data) {
@@ -2786,6 +2856,7 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(tBTA_AV_EVT event, void* p_d
           // Suspend failed, reset back tx flush state
           btif_a2dp_source_set_tx_flush(false);
         }
+        FinishStop(false);
         return false;
       }
 
@@ -2806,7 +2877,7 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(tBTA_AV_EVT event, void* p_d
       btif_report_audio_state(peer_.PeerAddress(), state,
                               peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
       // Suspend completed, clear local pending flags while entering Opened
-      peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateOpened);
+      FinishStop(true);
     } break;
 
     case tBTA_AV_EVT::STOP:
@@ -2827,9 +2898,7 @@ bool BtifAvStateMachine::StateStarted::ProcessEvent(tBTA_AV_EVT event, void* p_d
                               peer_.IsSource() ? A2dpType::kSink : A2dpType::kSource);
 
       // If stop was successful, change state to Open
-      if (p_av->suspend.status == BTA_AV_SUCCESS) {
-        peer_.StateMachine().TransitionTo(BtifAvStateMachine::kStateOpened);
-      }
+      FinishStop(p_av->suspend.status == BTA_AV_SUCCESS);
 
       break;
 
@@ -4038,6 +4107,28 @@ void btif_av_stream_start_with_latency(bool use_latency_mode) {
   do_in_main_thread(base::BindOnce(&btif_av_handle_event,
                                    AVDT_TSEP_SNK,  // peer_sep
                                    btif_av_source_active_peer(), kBtaHandleUnknown, btif_av_event));
+}
+
+bool btif_av_stream_start_when_ready(const StreamStartRequest& request) {
+  const RawAddress address = btif_av_source_active_peer();
+  if (address.IsEmpty()) {
+    return false;
+  }
+
+  return static_cast<bool>(do_in_main_thread(base::BindOnce(
+          [](const RawAddress& address, const StreamStartRequest& request) {
+            if (address != btif_av_source.ActivePeer()) {
+              return;
+            }
+            auto* peer = btif_av_source.FindPeer(address);
+            if (peer != nullptr) {
+              start_source_stream_when_ready(*peer, request);
+            } else {
+              bluetooth::audio::a2dp::ack_stream_started(bluetooth::audio::a2dp::Status::FAILURE,
+                                                         &request);
+            }
+          },
+          address, request)));
 }
 
 void btif_av_stream_stop(const RawAddress& peer_address) {
