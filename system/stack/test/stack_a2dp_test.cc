@@ -16,6 +16,7 @@
  *
  ******************************************************************************/
 
+#include <bluetooth/sysprop.h>
 #include <dlfcn.h>
 #include <gtest/gtest.h>
 
@@ -1072,4 +1073,130 @@ TEST_F(A2dpCodecConfigTest, aptx_adaptive_set_codec_config) {
   EXPECT_EQ(codec_info_result[28], 0xaa);
   EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 48000);
   EXPECT_EQ(A2DP_SourceCodecIndex(codec_info_result), BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE);
+}
+
+namespace {
+
+constexpr char kAptxAdaptiveR2_2Property[] =
+        "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support";
+
+// Sink with 44.1 and 48 kHz whose features byte has the R2.2 decoder bit.
+constexpr uint8_t kAptxAdaptiveR2_2Sink[AVDT_CODEC_SIZE] = {
+        0x2a, 0x00, 0xff, 0xd7, 0x00, 0x00, 0x00, 0xad, 0x00, 0x51, 0x0a,
+        0x37, 0x6a, 0xc8, 0x7d, 0x64, 0x7d, 0x00, 0x01, 0x87, 0x00, 0x00,
+        0x0f, 0x02, 0x03, 0x03, 0x03, 0x00, 0xaa};
+
+class AptxAdaptiveWithUserConfig : public A2dpCodecConfigAptxAdaptive {
+public:
+  AptxAdaptiveWithUserConfig() : A2dpCodecConfigAptxAdaptive(BTAV_A2DP_CODEC_PRIORITY_DEFAULT) {}
+
+  tA2DP_STATUS Negotiate(const uint8_t* sink_capability, btav_a2dp_codec_sample_rate_t sample_rate,
+                         uint8_t* p_result) {
+    memset(p_result, 0, AVDT_CODEC_SIZE);
+    codec_user_config_.sample_rate = sample_rate;
+    return setCodecConfig(sink_capability, true /* is_capability */, p_result);
+  }
+
+  btav_a2dp_codec_sample_rate_t SelectableSampleRates(const uint8_t* sink_capability) {
+    codec_selectable_capability_.sample_rate = BTAV_A2DP_CODEC_SAMPLE_RATE_NONE;
+    EXPECT_TRUE(setPeerCodecCapabilities(sink_capability));
+    return codec_selectable_capability_.sample_rate;
+  }
+};
+
+class AptxAdaptiveR2_2Test : public A2dpCodecConfigTest {
+protected:
+  void SetUp() override {
+    A2dpCodecConfigTest::SetUp();
+    ASSERT_TRUE(bluetooth::os::SetSystemProperty(kAptxAdaptiveR2_2Property, "true"));
+  }
+  void TearDown() override {
+    bluetooth::os::SetSystemProperty(kAptxAdaptiveR2_2Property, "false");
+    A2dpCodecConfigTest::TearDown();
+  }
+  uint8_t result_[AVDT_CODEC_SIZE];
+};
+
+}  // namespace
+
+TEST_F(A2dpCodecConfigTest, aptx_adaptive_r2_2_sink_with_r2_2_off) {
+  uint8_t result[AVDT_CODEC_SIZE];
+  ASSERT_TRUE(bluetooth::os::SetSystemProperty(kAptxAdaptiveR2_2Property, "false"));
+  AptxAdaptiveWithUserConfig codec_config;
+  ASSERT_EQ(codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE, result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result), 48000);
+  EXPECT_EQ(result[19], 0x83);
+  EXPECT_EQ(codec_config.SelectableSampleRates(kAptxAdaptiveR2_2Sink),
+            BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+}
+
+TEST_F(AptxAdaptiveR2_2Test, prefers_44100) {
+  AptxAdaptiveWithUserConfig codec_config;
+  ASSERT_EQ(codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   result_),
+            A2DP_SUCCESS);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 44100);
+  EXPECT_EQ(result_[18], 0x01);
+  EXPECT_EQ(result_[19], 0x97);
+  EXPECT_EQ(codec_config.SelectableSampleRates(kAptxAdaptiveR2_2Sink),
+            BTAV_A2DP_CODEC_SAMPLE_RATE_44100 | BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+}
+
+TEST_F(AptxAdaptiveR2_2Test, keeps_user_sample_rate) {
+  AptxAdaptiveWithUserConfig codec_config;
+  ASSERT_EQ(codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_48000,
+                                   result_),
+            A2DP_SUCCESS);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 48000);
+}
+
+TEST_F(AptxAdaptiveR2_2Test, older_sinks_do_not_use_44100) {
+  uint8_t r2_1_sink[AVDT_CODEC_SIZE];
+  memcpy(r2_1_sink, kAptxAdaptiveR2_2Sink, sizeof(r2_1_sink));
+  r2_1_sink[19] = 0x03;
+  uint8_t r1_sink[AVDT_CODEC_SIZE];
+  memcpy(r1_sink, kAptxAdaptiveR2_2Sink, sizeof(r1_sink));
+  r1_sink[18] = 0x00;
+  r1_sink[19] = 0x00;
+
+  for (const uint8_t* sink : {r2_1_sink, r1_sink}) {
+    AptxAdaptiveWithUserConfig codec_config;
+    // An R2.2 sink negotiated first must not leave its sample rate behind.
+    ASSERT_EQ(codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                     result_),
+              A2DP_SUCCESS);
+    ASSERT_EQ(codec_config.Negotiate(sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE, result_),
+              A2DP_SUCCESS);
+    EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 48000);
+    EXPECT_EQ(codec_config.SelectableSampleRates(sink), BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+  }
+}
+
+TEST_F(AptxAdaptiveR2_2Test, rejects_older_sink_without_common_sample_rate) {
+  uint8_t sink[AVDT_CODEC_SIZE];
+  memcpy(sink, kAptxAdaptiveR2_2Sink, sizeof(sink));
+  sink[9] = 0x41;
+  sink[19] = 0x03;
+  AptxAdaptiveWithUserConfig codec_config;
+  EXPECT_EQ(codec_config.Negotiate(sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE, result_),
+            A2DP_NOT_SUPPORTED_SAMPLING_FREQUENCY);
+}
+
+TEST_F(AptxAdaptiveR2_2Test, property_change_waits_for_the_next_codec) {
+  AptxAdaptiveWithUserConfig codec_config;
+  ASSERT_TRUE(bluetooth::os::SetSystemProperty(kAptxAdaptiveR2_2Property, "false"));
+  // The advertised capability still has R2.2, so rate and features stay in step.
+  ASSERT_EQ(codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   result_),
+            A2DP_SUCCESS);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 44100);
+  EXPECT_EQ(result_[19], 0x97);
+
+  AptxAdaptiveWithUserConfig next_codec_config;
+  ASSERT_EQ(next_codec_config.Negotiate(kAptxAdaptiveR2_2Sink, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                        result_),
+            A2DP_SUCCESS);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 48000);
+  EXPECT_EQ(result_[19], 0x83);
 }
