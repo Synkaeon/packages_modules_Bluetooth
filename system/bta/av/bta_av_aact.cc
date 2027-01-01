@@ -3076,6 +3076,14 @@ static uint8_t bta_av_get_coex_opcode(void) {
             kA2dpCoexOpcodeDefault);
 }
 
+// The coex command must not go through offload_vendor_callback(): when it fails without a sub
+// opcode, that one takes it for a failed offload start.
+static void coex_vendor_callback(tBTM_VSC_CMPL* param) {
+  if (param->param_len < 1 || param->p_param_buf[0] != BTA_AV_SUCCESS) {
+    log::warn("setting the offload coex buffer count failed");
+  }
+}
+
 static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   tBTA_AV value{0};
   uint8_t sub_opcode = 0;
@@ -3117,16 +3125,12 @@ static void offload_vendor_callback(tBTM_VSC_CMPL* param) {
   } else {
     log::error("Offload failed for subopcode= {}, offload_start_pending_hndl={}", sub_opcode,
                bta_av_cb.offload_start_pending_hndl);
-    if (sub_opcode == bta_av_get_coex_opcode()) {
-      return;
-    }
-    if (sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP || sub_opcode == VS_HCI_A2DP_OFFLOAD_STOP_V2) {
-      l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
-        if (!success) {
-          log::error("failed resetting coex buffer cap");
-        }
-      }));
-    }
+    // Nothing is offloaded now, whether it was the start or the stop that failed
+    l2c_link_set_br_coex_buf_cap(0, base::BindOnce([](bool success) {
+      if (!success) {
+        log::error("failed resetting coex buffer cap");
+      }
+    }));
     if (com_android_bluetooth_flags_a2dp_ack_start_failure_during_suspend()) {
       if (sub_opcode == VS_HCI_A2DP_OFFLOAD_START || sub_opcode == VS_HCI_A2DP_OFFLOAD_START_V2 ||
           (sub_opcode == 0 && bta_av_cb.offload_start_pending_hndl != BTA_AV_INVALID_HANDLE)) {
@@ -3184,7 +3188,7 @@ static void bta_av_vendor_offload_start(tBTA_AV_SCB* p_scb, tBT_A2DP_OFFLOAD* of
     if (coex_buf_count > 0) {
       uint8_t mtk_param[] = {bta_av_get_coex_opcode(), coex_buf_count};
       get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, sizeof(mtk_param),
-                                                                  mtk_param, offload_vendor_callback);
+                                                                  mtk_param, coex_vendor_callback);
     }
     get_btm_client_interface().vendor.BTM_VendorSpecificCommand(HCI_CONTROLLER_A2DP, p_param - param,
                                                                 param, offload_vendor_callback);

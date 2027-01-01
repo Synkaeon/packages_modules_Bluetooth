@@ -785,8 +785,9 @@ void l2c_link_set_br_coex_buf_cap(uint16_t bufs_to_reserve, tL2C_COEX_READY cb) 
     return;
   }
 
-  if (bufs_to_reserve > l2cb.full_num_lm_acl_bufs) {
-    bufs_to_reserve = l2cb.full_num_lm_acl_bufs;
+  /* L2CAP needs at least one buffer, see l2c_link_adjust_allocation() */
+  if (bufs_to_reserve >= l2cb.full_num_lm_acl_bufs) {
+    bufs_to_reserve = l2cb.full_num_lm_acl_bufs > 0 ? l2cb.full_num_lm_acl_bufs - 1 : 0;
   }
   uint16_t new_bufs_count = l2cb.full_num_lm_acl_bufs - bufs_to_reserve;
   /* controller_xmit_window may exceed num_lm_acl_bufs, avoid wrapping around */
@@ -1111,6 +1112,19 @@ static void l2c_link_send_to_lower(tL2C_LCB* p_lcb, BT_HDR* p_buf,
   }
 }
 
+/* Gives the buffers of acked BR/EDR packets back, first to a coex buffer cap that waits for them */
+void l2c_link_return_br_acks(uint16_t num_acks) {
+  if (l2cb.pending_acks_until_coex_cb > num_acks) {
+    l2cb.pending_acks_until_coex_cb -= num_acks;
+  } else if (l2cb.pending_acks_until_coex_cb > 0) {
+    l2cb.controller_xmit_window += num_acks - l2cb.pending_acks_until_coex_cb;
+    l2cb.pending_acks_until_coex_cb = 0;
+    std::move(l2cb.coex_cb).Run(/* success= */ true);
+  } else {
+    l2cb.controller_xmit_window += num_acks;
+  }
+}
+
 void l2c_packets_completed(uint16_t handle, uint16_t num_sent) {
   tL2C_LCB* p_lcb = l2cu_find_lcb_by_handle(handle);
   if (p_lcb == nullptr) {
@@ -1120,17 +1134,7 @@ void l2c_packets_completed(uint16_t handle, uint16_t num_sent) {
 
   switch (p_lcb->transport) {
     case BT_TRANSPORT_BR_EDR: {
-      if (l2cb.pending_acks_until_coex_cb > 0) {
-        if (l2cb.pending_acks_until_coex_cb > num_sent) {
-          l2cb.pending_acks_until_coex_cb -= num_sent;
-        } else {
-          l2cb.controller_xmit_window += num_sent - l2cb.pending_acks_until_coex_cb;
-          l2cb.pending_acks_until_coex_cb = 0;
-          std::move(l2cb.coex_cb).Run(/* success= */ true);
-        }
-      } else {
-        l2cb.controller_xmit_window += num_sent;
-      }
+      l2c_link_return_br_acks(num_sent);
       if (p_lcb->is_round_robin_scheduling()) {
         l2cb.update_outstanding_classic_packets(num_sent);
       }

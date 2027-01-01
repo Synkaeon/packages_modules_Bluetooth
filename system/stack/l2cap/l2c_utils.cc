@@ -177,7 +177,7 @@ void l2cu_release_lcb(tL2C_LCB* p_lcb) {
         l2cb.controller_le_xmit_window = l2cb.num_lm_ble_bufs;
       }
     } else {
-      l2cb.controller_xmit_window += p_lcb->sent_not_acked;
+      l2c_link_return_br_acks(p_lcb->sent_not_acked);
       if (l2cb.controller_xmit_window > l2cb.num_lm_acl_bufs) {
         l2cb.controller_xmit_window = l2cb.num_lm_acl_bufs;
       }

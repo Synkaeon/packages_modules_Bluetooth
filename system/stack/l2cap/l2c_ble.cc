@@ -1027,6 +1027,7 @@ void l2c_link_process_ble_num_bufs(uint16_t num_lm_ble_bufs) {
   if (num_lm_ble_bufs == 0) {
     num_lm_ble_bufs = L2C_DEF_NUM_BLE_BUF_SHARED;
     l2cb.num_lm_acl_bufs -= L2C_DEF_NUM_BLE_BUF_SHARED;
+    l2cb.full_num_lm_acl_bufs -= L2C_DEF_NUM_BLE_BUF_SHARED;
   }
 
   l2cb.num_lm_ble_bufs = num_lm_ble_bufs;
