@@ -1755,8 +1755,13 @@ static void bta_ag_hfp_result(tBTA_AG_SCB* p_scb, const tBTA_AG_API_RESULT& resu
           (bta_ag_sco_is_open(p_scb) || bta_ag_sco_is_opening(p_scb) ||
            bta_ag_sco_is_codec_negotiating(p_scb)) &&
           !(p_scb->features & BTA_AG_FEAT_NOSCO)) {
+        const bool was_negotiating = bta_ag_sco_is_codec_negotiating(p_scb);
         p_scb->post_sco = BTA_AG_POST_SCO_CALL_END;
         bta_ag_sco_close(p_scb, tBTA_AG_DATA::kEmpty);
+        if (was_negotiating) {
+          /* no sco link yet, so no close event will send the indicators */
+          bta_ag_post_sco_close(p_scb, tBTA_AG_DATA::kEmpty);
+        }
       } else if (p_scb->post_sco == BTA_AG_POST_SCO_CALL_END_INCALL) {
         /* sco closing for outgoing call because of incoming call */
         /* Send only callsetup end indicator after sco close */
