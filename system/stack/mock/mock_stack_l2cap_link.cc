@@ -26,6 +26,7 @@
 #include "stack/include/bt_hdr.h"
 #include "stack/include/btm_status.h"
 #include "stack/include/l2cap_acl_interface.h"
+#include "stack/include/l2cap_av_interface.h"
 #include "stack/include/l2cap_controller_interface.h"
 #include "stack/include/l2cap_hci_link_interface.h"
 #include "stack/include/l2cap_security_interface.h"
@@ -65,6 +66,9 @@ void l2c_link_sec_comp(const RawAddress /* bda */, tBT_TRANSPORT /* transport */
 }
 
 void l2c_link_timeout(tL2C_LCB* /* p_lcb */) { inc_func_call_count(__func__); }
+void l2c_link_set_br_coex_buf_cap(uint16_t /* bufs_to_reserve */, tL2C_COEX_READY /* cb */) {
+  inc_func_call_count(__func__);
+}
 void l2c_packets_completed(uint16_t /* handle */, uint16_t /* num_sent */) {
   inc_func_call_count(__func__);
 }
