@@ -238,6 +238,8 @@ public:
     uint16_t vendor_connection_handle_min_;
     uint16_t vendor_connection_handle_max_;
     uint8_t connection_proximity_threshold_support_;
+    // Read with the QTI add-on features, not with the vendor capabilities.
+    bool aptx_adaptive_source_offload_support_;
   };
 
   virtual uint32_t GetDabSupportedCodecs() const = 0;
