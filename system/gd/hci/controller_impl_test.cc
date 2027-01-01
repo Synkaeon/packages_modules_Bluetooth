@@ -119,10 +119,23 @@ public:
   }
 
   void EnqueueCommand(
-          std::unique_ptr<CommandBuilder> /* command */,
-          common::ContextualOnceCallback<
-                  void(const CommandStatusOrCompleteView&)> /* on_status_or_complete */) override {
-    FAIL() << "ControllerImpl properties should not generate Command Status";
+          std::unique_ptr<CommandBuilder> command,
+          common::ContextualOnceCallback<void(const CommandStatusOrCompleteView&)>
+                  on_status_or_complete) override {
+    auto command_view = CommandView::Create(packet::PacketView<packet::kLittleEndian>(
+            std::make_shared<std::vector<uint8_t>>(command->SerializeToBytes())));
+    ASSERT_TRUE(command_view.IsValid());
+    ASSERT_EQ(OpCode::QTI_READ_ADD_ON_FEATURES, command_view.GetOpCode());
+    qti_read_add_on_features_count++;
+    ASSERT_NE(nullptr, qti_add_on_features_);
+    auto event = EventView::Create(packet::PacketView<packet::kLittleEndian>(
+            std::make_shared<std::vector<uint8_t>>(qti_add_on_features_->SerializeToBytes())));
+    ASSERT_TRUE(event.IsValid());
+    if (event.GetEventCode() == EventCode::COMMAND_STATUS) {
+      on_status_or_complete(CommandStatusView::Create(event));
+    } else {
+      on_status_or_complete(CommandCompleteView::Create(event));
+    }
   }
 
   void SetVendorAclHandleRange(uint16_t min, uint16_t max) override {
@@ -162,10 +175,10 @@ public:
       } break;
       case (OpCode::READ_LOCAL_VERSION_INFORMATION): {
         LocalVersionInformation local_version_information;
-        local_version_information.hci_version_ = HciVersion::V_6_0;
+        local_version_information.hci_version_ = hci_version_;
         local_version_information.hci_revision_ = 0x1234;
         local_version_information.lmp_version_ = LmpVersion::V_4_2;
-        local_version_information.manufacturer_name_ = 0xBAD;
+        local_version_information.manufacturer_name_ = manufacturer_name_;
         local_version_information.lmp_subversion_ = 0x5678;
         event_builder = ReadLocalVersionInformationCompleteBuilder::Create(
                 num_packets, ErrorCode::SUCCESS, local_version_information);
@@ -379,6 +392,10 @@ public:
   }
 
   std::unique_ptr<EventBuilder> vendor_capabilities_ = nullptr;
+  std::unique_ptr<EventBuilder> qti_add_on_features_ = nullptr;
+  uint16_t manufacturer_name_ = 0xBAD;
+  HciVersion hci_version_ = HciVersion::V_6_0;
+  int qti_read_add_on_features_count = 0;
   std::vector<LeHostFeatureBits> le_set_host_feature_bits;
   std::vector<Enable> le_set_host_feature_enables;
   uint64_t le_features_to_return = kDefaultLeFeatures;
@@ -406,6 +423,9 @@ protected:
     test_hci_layer_ = std::make_unique<HciLayerFakeForController>(client_handler_);
     test_hci_layer_->vendor_capabilities_ = std::move(vendor_capabilities_);
     vendor_capabilities_.reset();
+    test_hci_layer_->manufacturer_name_ = manufacturer_name_;
+    test_hci_layer_->hci_version_ = hci_version_;
+    test_hci_layer_->qti_add_on_features_ = std::move(qti_add_on_features_);
     controller_ = std::make_unique<ControllerImpl>(client_handler_, test_hci_layer_.get());
   }
 
@@ -425,6 +445,9 @@ protected:
   std::unique_ptr<ControllerImpl> controller_ = nullptr;
   uint16_t feature_spec_version_ = 98;
   std::unique_ptr<EventBuilder> vendor_capabilities_ = nullptr;
+  std::unique_ptr<EventBuilder> qti_add_on_features_ = nullptr;
+  uint16_t manufacturer_name_ = 0xBAD;
+  HciVersion hci_version_ = HciVersion::V_6_0;
 };
 }  // namespace
 
@@ -561,6 +584,77 @@ protected:
 };
 
 TEST_F(ControllerTest, startup_teardown) {}
+
+class ControllerQtiTest : public ControllerTest {
+protected:
+  // Each test starts the controller with its own answer.
+  void SetUp() override { manufacturer_name_ = LMP_COMPID_QTI; }
+
+  void Start(std::unique_ptr<EventBuilder> qti_add_on_features) {
+    qti_add_on_features_ = std::move(qti_add_on_features);
+    ControllerTest::SetUp();
+  }
+
+  void StartWithFeatures(ErrorCode status, const std::vector<uint8_t>& features) {
+    Start(QtiReadAddOnFeaturesCompleteBuilder::Create(1, status, 0x0021, 0x0001, features));
+  }
+
+  bool AptxAdaptiveSupported() {
+    return controller_->GetVendorCapabilities().aptx_adaptive_source_offload_support_;
+  }
+};
+
+TEST_F(ControllerQtiTest, aptx_adaptive_supported) {
+  StartWithFeatures(ErrorCode::SUCCESS, {0x9c, 0x7d, 0x7f, 0xfc, 0xf0});
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_TRUE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, aptx_adaptive_not_reported) {
+  StartWithFeatures(ErrorCode::SUCCESS, {0xff, 0xbf, 0xff, 0xff, 0xff});
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, add_on_features_too_short) {
+  StartWithFeatures(ErrorCode::SUCCESS, {0xff});
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, add_on_features_error) {
+  StartWithFeatures(ErrorCode::HARDWARE_FAILURE, {0xff, 0xff, 0xff, 0xff, 0xff});
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, add_on_features_command_unknown) {
+  auto payload = std::make_unique<RawBuilder>();
+  payload->AddOctets1(static_cast<uint8_t>(ErrorCode::UNKNOWN_HCI_COMMAND));
+  Start(CommandCompleteBuilder::Create(1, OpCode::QTI_READ_ADD_ON_FEATURES, std::move(payload)));
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, add_on_features_command_status) {
+  Start(CommandStatusBuilder::Create(ErrorCode::UNKNOWN_HCI_COMMAND, 1,
+                                     OpCode::QTI_READ_ADD_ON_FEATURES,
+                                     std::make_unique<RawBuilder>()));
+  ASSERT_EQ(1, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerQtiTest, add_on_features_not_read_before_5_0) {
+  hci_version_ = HciVersion::V_4_2;
+  Start(nullptr);
+  ASSERT_EQ(0, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(AptxAdaptiveSupported());
+}
+
+TEST_F(ControllerTest, add_on_features_not_read_from_other_controllers) {
+  ASSERT_EQ(0, test_hci_layer_->qti_read_add_on_features_count);
+  ASSERT_FALSE(controller_->GetVendorCapabilities().aptx_adaptive_source_offload_support_);
+}
 
 TEST_F(ControllerTest, read_controller_info) {
   ASSERT_EQ(controller_->GetAclPacketLength(), test_hci_layer_->acl_data_packet_length);
@@ -1302,6 +1396,7 @@ TEST_F(ControllerTest, AllOpCodeMappings) {
   expected_support[OpCode::MSFT_OPCODE_INTEL] = false;
   expected_support[OpCode::MSFT_OPCODE_MEDIATEK] = false;
   expected_support[OpCode::MSFT_OPCODE_QUALCOMM] = false;
+  expected_support[OpCode::QTI_READ_ADD_ON_FEATURES] = false;
 
   // HDT-related opcodes
   expected_support[OpCode::LE_SET_DATA_LENGTH_V2] = true;

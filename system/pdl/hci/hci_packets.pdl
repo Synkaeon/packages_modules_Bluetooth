@@ -490,6 +490,7 @@ enum OpCode : 16 {
   // VENDOR_SPECIFIC
   // MSFT_OPCODE_xxxx below is needed for the tests.
   MSFT_OPCODE_INTEL = 0xFC1E,
+  QTI_READ_ADD_ON_FEATURES = 0xFC1D,
   LE_GET_VENDOR_CAPABILITIES = 0xFD53,
   LE_MULTI_ADVT = 0xFD54,
   LE_BATCH_SCAN = 0xFD56,
@@ -5530,6 +5531,20 @@ packet LeCsTestEndStatus : CommandStatus (command_op_code = LE_CS_TEST_END) {
 }
 
   // VENDOR_SPECIFIC
+packet QtiReadAddOnFeatures : VendorCommand (op_code = QTI_READ_ADD_ON_FEATURES) {
+}
+
+test QtiReadAddOnFeatures {
+  "\x1d\xfc\x00",
+}
+
+packet QtiReadAddOnFeaturesComplete : CommandComplete (command_op_code = QTI_READ_ADD_ON_FEATURES) {
+  status : ErrorCode,
+  product_id : 16,
+  response_version : 16,
+  features : 8[],
+}
+
 packet LeGetVendorCapabilities : VendorCommand (op_code = LE_GET_VENDOR_CAPABILITIES) {
 }
 

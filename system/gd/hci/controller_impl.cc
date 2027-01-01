@@ -34,6 +34,10 @@
 namespace bluetooth {
 namespace hci {
 
+// Source codec byte of the QTI add-on features and its aptX Adaptive bit.
+constexpr size_t kQtiSourceCodecFeatures = 1;
+constexpr uint8_t kQtiSourceAptxAdaptive = 0x40;
+
 constexpr int kMinEncryptionKeySize = 7;
 constexpr int kMaxEncryptionKeySize = 16;
 
@@ -311,6 +315,21 @@ struct ControllerImpl::impl {
               handler_->BindOnceOn(this, &ControllerImpl::impl::le_get_vendor_capabilities_handler,
                                    std::move(vendor_promise)));
       vendor_future.wait();
+
+      // The A2DP offload v2 commands do not use these features, and controllers
+      // before 5.0 do not have this command.
+      if (local_version_information_.manufacturer_name_ == LMP_COMPID_QTI &&
+          local_version_information_.hci_version_ >= HciVersion::V_5_0 &&
+          vendor_capabilities_.a2dp_offload_v2_support_ == 0x00) {
+        std::promise<void> features_promise;
+        auto features_future = features_promise.get_future();
+        hci_->EnqueueCommand(
+                QtiReadAddOnFeaturesBuilder::Create(),
+                handler_->BindOnceOn(this,
+                                     &ControllerImpl::impl::qti_read_add_on_features_handler,
+                                     std::move(features_promise)));
+        features_future.wait();
+      }
     } else {
       vendor_capabilities_.is_supported_ = 0x00;
     }
@@ -722,6 +741,7 @@ struct ControllerImpl::impl {
     vendor_capabilities_.vendor_connection_handle_min_ = 0x0000;
     vendor_capabilities_.vendor_connection_handle_max_ = 0x0000;
     vendor_capabilities_.connection_proximity_threshold_support_ = 0x00;
+    vendor_capabilities_.aptx_adaptive_source_offload_support_ = false;
 
     if (!complete_view.IsValid()) {
       vendor_promise.set_value();
@@ -840,6 +860,25 @@ struct ControllerImpl::impl {
     }
 
     vendor_promise.set_value();
+  }
+
+  void qti_read_add_on_features_handler(std::promise<void> features_promise,
+                                        const CommandStatusOrCompleteView& view) {
+    // Controllers without this command may answer with either event. They
+    // leave the features unsupported.
+    if (std::holds_alternative<CommandCompleteView>(view)) {
+      auto complete_view =
+              QtiReadAddOnFeaturesCompleteView::Create(std::get<CommandCompleteView>(view));
+      if (complete_view.IsValid() && complete_view.GetStatus() == ErrorCode::SUCCESS) {
+        auto features = complete_view.GetFeatures();
+        vendor_capabilities_.aptx_adaptive_source_offload_support_ =
+                features.size() > kQtiSourceCodecFeatures &&
+                (features[kQtiSourceCodecFeatures] & kQtiSourceAptxAdaptive) != 0;
+      }
+    }
+    log::info("aptX Adaptive source offload support: {}",
+              vendor_capabilities_.aptx_adaptive_source_offload_support_);
+    features_promise.set_value();
   }
 
   void le_get_dynamic_audio_buffer_support_handler(std::promise<void> vendor_promise,
@@ -1363,6 +1402,9 @@ struct ControllerImpl::impl {
         return false;
       case OpCode::MSFT_OPCODE_QUALCOMM:
         return false;
+      // Not reported in local_supported_commands_.
+      case OpCode::QTI_READ_ADD_ON_FEATURES:
+        return false;
       // undefined in local_supported_commands_
       case OpCode::READ_LOCAL_SUPPORTED_COMMANDS:
         return true;
@@ -1850,7 +1892,8 @@ void ControllerImpl::impl::dump(OutputT&& out) const {
           "        sniff_offload_support: {}\n"
           "        big_set_channel_map_classification_support: {}\n"
           "        vendor_connection_handle_min: {}\n"
-          "        vendor_connection_handle_max: {}\n",
+          "        vendor_connection_handle_max: {}\n"
+          "        aptx_adaptive_source_offload_support: {}\n",
           vendor_capabilities_.is_supported_, vendor_capabilities_.max_advt_instances_,
           vendor_capabilities_.offloaded_resolution_of_private_address_,
           vendor_capabilities_.total_scan_results_storage_, vendor_capabilities_.max_irk_list_sz_,
@@ -1868,7 +1911,8 @@ void ControllerImpl::impl::dump(OutputT&& out) const {
           vendor_capabilities_.sniff_offload_support_,
           vendor_capabilities_.big_set_channel_map_classification_support_,
           vendor_capabilities_.vendor_connection_handle_min_,
-          vendor_capabilities_.vendor_connection_handle_max_);
+          vendor_capabilities_.vendor_connection_handle_max_,
+          vendor_capabilities_.aptx_adaptive_source_offload_support_);
 }
 
 void ControllerImpl::Dump(int fd) const {
