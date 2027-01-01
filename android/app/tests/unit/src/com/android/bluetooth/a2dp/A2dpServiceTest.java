@@ -35,10 +35,13 @@ import static com.google.common.truth.Truth.assertThat;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
+import static org.mockito.Mockito.atLeast;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
+import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.timeout;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
@@ -46,14 +49,18 @@ import static org.mockito.Mockito.verify;
 import android.bluetooth.BluetoothA2dp;
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
+import android.bluetooth.BluetoothCodecType;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothStatusCodes;
 import android.bluetooth.BluetoothUuid;
 import android.companion.CompanionDeviceManager;
 import android.content.Intent;
+import android.media.AudioDeviceCallback;
+import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
 import android.media.BluetoothProfileConnectionInfo;
+import android.os.Handler;
 import android.os.Looper;
 import android.os.ParcelUuid;
 import android.platform.test.flag.junit.CheckFlagsRule;
@@ -84,6 +91,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.hamcrest.MockitoHamcrest;
+import org.mockito.verification.VerificationMode;
 
 import platform.test.runner.parameterized.Parameters;
 
@@ -101,6 +109,7 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
 
     @Mock private A2dpNativeInterface mMockNativeInterface;
     @Mock private ActiveDeviceManager mActiveDeviceManager;
+    @Mock private AudioDeviceInfo mA2dpOutput;
     @Mock private AudioManager mAudioManager;
     @Mock private AvrcpTargetService mAvrcpTargetService;
     @Mock private SilenceDeviceManager mSilenceDeviceManager;
@@ -969,6 +978,101 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
                 hasAction(BluetoothA2dp.ACTION_ACTIVE_DEVICE_CHANGED),
                 hasExtra(BluetoothDevice.EXTRA_DEVICE, mDevice));
         verify(mAvrcpTargetService).handleA2dpActiveDeviceChanged(mDevice);
+    }
+
+    @Test
+    public void testStoredCodecWaitsForA2dpOutput() {
+        connectDeviceWithStoredAacAndNoOutput();
+        verifyAacRequested(never());
+
+        reportA2dpOutputAdded(getTestDevice(6));
+        verifyAacRequested(never());
+
+        reportA2dpOutputAdded(mDevice);
+        reportA2dpOutputAdded(mDevice);
+        verifyAacRequested(times(1));
+    }
+
+    @Test
+    public void testStoredCodecAppliedAtOnceWithA2dpOutput() {
+        setA2dpOutput(mDevice);
+        connectDeviceWithStoredAac();
+        verifyAacRequested(times(1));
+    }
+
+    @Test
+    public void testDeferredStoredCodecDroppedAfterDisconnect() {
+        connectDeviceWithStoredAacAndNoOutput();
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+
+        reportA2dpOutputAdded(mDevice);
+        verifyAacRequested(never());
+    }
+
+    private void connectDeviceWithStoredAacAndNoOutput() {
+        doReturn(new AudioDeviceInfo[0])
+                .when(mAudioManager)
+                .getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        connectDeviceWithStoredAac();
+    }
+
+    private void connectDeviceWithStoredAac() {
+        // The optional codecs request must not select AAC by itself
+        doReturn(BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED)
+                .when(mStorage)
+                .getA2dpOptionalCodecsEnabled(mDevice);
+        doReturn(BluetoothCodecType.CODEC_ID_AAC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+        BluetoothCodecConfig sbc = codecConfig(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC);
+        BluetoothCodecConfig aac = codecConfig(BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC);
+        List<BluetoothCodecConfig> capabilities = List.of(sbc, aac);
+        connectDeviceWithCodecStatus(
+                mDevice, new BluetoothCodecStatus(sbc, capabilities, capabilities));
+    }
+
+    private static BluetoothCodecConfig codecConfig(int codecType) {
+        return buildBluetoothCodecConfig(
+                codecType,
+                BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT,
+                BluetoothCodecConfig.SAMPLE_RATE_44100,
+                BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                0,
+                0,
+                0,
+                0);
+    }
+
+    private void verifyAacRequested(VerificationMode mode) {
+        verify(mMockNativeInterface, mode)
+                .setCodecConfigPreference(
+                        eq(mDevice),
+                        argThat(
+                                configs ->
+                                        configs[0].getExtendedCodecType().getCodecId()
+                                                == BluetoothCodecType.CODEC_ID_AAC));
+    }
+
+    private void setA2dpOutput(BluetoothDevice device) {
+        doReturn(AudioDeviceInfo.TYPE_BLUETOOTH_A2DP).when(mA2dpOutput).getType();
+        doReturn(true).when(mA2dpOutput).isSink();
+        doReturn(device.getAddress()).when(mA2dpOutput).getAddress();
+        doReturn(new AudioDeviceInfo[] {mA2dpOutput})
+                .when(mAudioManager)
+                .getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+    }
+
+    private void reportA2dpOutputAdded(BluetoothDevice device) {
+        setA2dpOutput(device);
+        ArgumentCaptor<AudioDeviceCallback> callbacks =
+                ArgumentCaptor.forClass(AudioDeviceCallback.class);
+        ArgumentCaptor<Handler> handlers = ArgumentCaptor.forClass(Handler.class);
+        verify(mAudioManager, atLeast(1))
+                .registerAudioDeviceCallback(callbacks.capture(), handlers.capture());
+        // The stored codec callback is registered last with either active-device handling flag
+        AudioDeviceCallback callback = callbacks.getValue();
+        handlers.getValue()
+                .post(() -> callback.onAudioDevicesAdded(new AudioDeviceInfo[] {mA2dpOutput}));
+        dispatchAtLeastOneMessage();
     }
 
     private void connectDeviceWithCodecStatus(

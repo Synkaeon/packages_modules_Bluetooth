@@ -69,6 +69,7 @@ import com.android.internal.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 
@@ -96,6 +97,9 @@ public class A2dpService extends ConnectableProfile {
     private final ConcurrentMap<BluetoothDevice, A2dpStateMachine> mStateMachines =
             new ConcurrentHashMap<>();
 
+    // Devices whose stored codec is applied once AudioManager lists their output
+    private final Set<BluetoothDevice> mDeferredCodecIdPreferences = ConcurrentHashMap.newKeySet();
+
     // Protect setActiveDevice()/removeActiveDevice() so all invoked is handled sequentially
     private final Object mActiveSwitchingGuard = new Object();
 
@@ -107,6 +111,8 @@ public class A2dpService extends ConnectableProfile {
 
     private final AudioManagerAudioDeviceCallback mAudioManagerAudioDeviceCallback =
             new AudioManagerAudioDeviceCallback();
+    private final AudioDeviceCallback mCodecPreferenceAudioDeviceCallback =
+            new CodecPreferenceAudioDeviceCallback();
 
     public A2dpService(
             AdapterService adapterService,
@@ -169,6 +175,7 @@ public class A2dpService extends ConnectableProfile {
         if (!Flags.admCentralizeActiveDeviceHandling()) {
             mAudioManager.registerAudioDeviceCallback(mAudioManagerAudioDeviceCallback, mHandler);
         }
+        mAudioManager.registerAudioDeviceCallback(mCodecPreferenceAudioDeviceCallback, mHandler);
     }
 
     public static boolean isEnabled() {
@@ -191,6 +198,8 @@ public class A2dpService extends ConnectableProfile {
         if (!Flags.admCentralizeActiveDeviceHandling()) {
             mAudioManager.unregisterAudioDeviceCallback(mAudioManagerAudioDeviceCallback);
         }
+        mAudioManager.unregisterAudioDeviceCallback(mCodecPreferenceAudioDeviceCallback);
+        mDeferredCodecIdPreferences.clear();
 
         // Step 6: Cleanup native interface
         mNativeInterface.cleanup();
@@ -1045,6 +1054,37 @@ public class A2dpService extends ConnectableProfile {
         }
     }
 
+    private static boolean isA2dpOutput(AudioDeviceInfo deviceInfo) {
+        return deviceInfo.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP && deviceInfo.isSink();
+    }
+
+    private boolean hasA2dpOutput(BluetoothDevice device) {
+        for (AudioDeviceInfo output :
+                mAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (isA2dpOutput(output)
+                    && device.getAddress().equalsIgnoreCase(output.getAddress())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private class CodecPreferenceAudioDeviceCallback extends AudioDeviceCallback {
+        @Override
+        public void onAudioDevicesAdded(AudioDeviceInfo[] addedDevices) {
+            for (AudioDeviceInfo added : addedDevices) {
+                if (!isA2dpOutput(added)) {
+                    continue;
+                }
+                for (BluetoothDevice device : mDeferredCodecIdPreferences) {
+                    if (device.getAddress().equalsIgnoreCase(added.getAddress())) {
+                        applyCodecIdPreference(device);
+                    }
+                }
+            }
+        }
+    }
+
     /* Notifications of audio device connection/disconnection events. */
     private class AudioManagerAudioDeviceCallback extends AudioDeviceCallback {
         @Override
@@ -1329,9 +1369,16 @@ public class A2dpService extends ConnectableProfile {
      * priorities do not survive a disconnection, so the choice has to be applied again every time
      * the peer reports its capabilities.
      *
+     * <p>A codec change restarts the audio HAL session, which fails the output that AudioService is
+     * adding. The choice therefore waits until AudioManager lists the output of the device.
+     *
      * @param device is the remote bluetooth device
      */
     private void applyCodecIdPreference(BluetoothDevice device) {
+        mDeferredCodecIdPreferences.remove(device);
+        if (getConnectionState(device) != STATE_CONNECTED) {
+            return;
+        }
         long codecId = getStorage().getA2dpCodecIdPreference(device);
         if (codecId == BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE) {
             return;
@@ -1351,6 +1398,10 @@ public class A2dpService extends ConnectableProfile {
                         .orElse(null);
         if (selectable == null) {
             Log.i(TAG, "applyCodecIdPreference: codec " + codecId + " is not selectable");
+            return;
+        }
+        if (!hasA2dpOutput(device)) {
+            mDeferredCodecIdPreferences.add(device);
             return;
         }
         Log.i(TAG, "applyCodecIdPreference(" + device + "): codec " + codecId);
@@ -1418,6 +1469,7 @@ public class A2dpService extends ConnectableProfile {
 
         // Check if the device is disconnected - if unbond, remove the state machine
         if (toState == STATE_DISCONNECTED) {
+            mDeferredCodecIdPreferences.remove(device);
             if (getAdapterService().getBondState(device) == BluetoothDevice.BOND_NONE) {
                 removeStateMachine(device);
             }
