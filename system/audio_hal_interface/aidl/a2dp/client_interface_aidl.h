@@ -20,6 +20,7 @@
 #include <hardware/audio.h>
 
 #include <ctime>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -149,6 +150,12 @@ protected:
    * Invoked when binder died
    ***/
   static void binderDiedCallbackAidl(void* cookie_ptr);
+
+  // Only the Bluetooth main thread reads or clears client.
+  struct DeathState {
+    BluetoothAudioClientInterface* client;
+  };
+  std::shared_ptr<DeathState> death_state_ = std::make_shared<DeathState>(DeathState{this});
 
   std::shared_ptr<IBluetoothAudioProvider> provider_;
   std::shared_ptr<IBluetoothAudioProviderFactory> provider_factory_;

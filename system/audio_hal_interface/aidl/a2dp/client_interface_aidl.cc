@@ -47,14 +47,15 @@ BluetoothAudioClientInterface::BluetoothAudioClientInterface(
       latency_modes_({LatencyMode::FREE}) {
   death_recipient_ =
           ::ndk::ScopedAIBinder_DeathRecipient(AIBinder_DeathRecipient_new(binderDiedCallbackAidl));
+  AIBinder_DeathRecipient_setOnUnlinked(death_recipient_.get(), [](void* cookie) {
+    delete static_cast<std::shared_ptr<DeathState>*>(cookie);
+  });
   transport_ = std::make_shared<A2dpTransport>(sessionType, stream_callbacks);
   FetchAudioProvider();
 }
 
 BluetoothAudioClientInterface::~BluetoothAudioClientInterface() {
-  if (provider_factory_ != nullptr) {
-    AIBinder_unlinkToDeath(provider_factory_->asBinder().get(), death_recipient_.get(), nullptr);
-  }
+  death_state_->client = nullptr;
 }
 
 bool BluetoothAudioClientInterface::IsValid() const {
@@ -199,7 +200,8 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
   log::assert_that(provider_ != nullptr, "assert failed: provider_ != nullptr");
 
   binder_status_t binder_status =
-          AIBinder_linkToDeath(provider_factory_->asBinder().get(), death_recipient_.get(), this);
+          AIBinder_linkToDeath(provider_factory_->asBinder().get(), death_recipient_.get(),
+                               new std::shared_ptr<DeathState>(death_state_));
   if (binder_status != STATUS_OK) {
     log::error("Failed to linkToDeath {}", static_cast<int>(binder_status));
   }
@@ -209,14 +211,18 @@ void BluetoothAudioClientInterface::FetchAudioProvider() {
 }
 
 void BluetoothAudioClientInterface::binderDiedCallbackAidl(void* ptr) {
-  auto client = static_cast<BluetoothAudioClientInterface*>(ptr);
-  if (client == nullptr) {
+  if (ptr == nullptr) {
     log::error("null audio HAL died!");
     return;
   }
 
-  do_in_main_thread(base::BindOnce(&BluetoothAudioClientInterface::RenewAudioProviderAndSession,
-                                   base::Unretained(client)));
+  do_in_main_thread(base::BindOnce(
+          [](std::shared_ptr<DeathState> state) {
+            if (state->client != nullptr) {
+              state->client->RenewAudioProviderAndSession();
+            }
+          },
+          *static_cast<std::shared_ptr<DeathState>*>(ptr)));
 }
 
 bool BluetoothAudioClientInterface::UpdateAudioConfig(const AudioConfiguration& audio_config) {
