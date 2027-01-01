@@ -586,7 +586,25 @@ static bool A2DP_Get_Aptx_AdaptiveR2_1_Supported() {
   return bluetooth::os::GetSystemPropertyBool("persist.vendor.qcom.bluetooth.aptxadaptiver2_1_support", true);
 }
 
-static bool A2DP_Get_Aptx_AdaptiveR2_2_Supported() { return false; }
+static bool A2DP_Get_Aptx_AdaptiveR2_2_Supported() {
+  return bluetooth::os::GetSystemPropertyBool(
+          "persist.vendor.qcom.bluetooth.aptxadaptiver2_2_support", false);
+}
+
+static bool sink_supports_r2_2(const tA2DP_APTX_ADAPTIVE_CIE& sink) {
+  return sink.aptx_data.cap_ext_ver_num == A2DP_APTX_ADAPTIVE_CAP_EXT_VER_NUM &&
+         (sink.aptx_data.aptx_adaptive_sup_features & APTX_ADAPTIVE_SINK_R2_2_SUPPORT_CAP);
+}
+
+// Returns the source sample rates usable with |sink|. 44.1 kHz needs R2.2 on
+// both sides.
+static uint8_t source_sample_rates(const tA2DP_APTX_ADAPTIVE_CIE& sink) {
+  uint8_t sample_rates = a2dp_aptx_adaptive_caps.sampleRate;
+  if (!sink_supports_r2_2(sink)) {
+    sample_rates &= ~A2DP_APTX_ADAPTIVE_SAMPLERATE_44100;
+  }
+  return sample_rates;
+}
 
 A2dpCodecConfigAptxAdaptive::A2dpCodecConfigAptxAdaptive(btav_a2dp_codec_priority_t codec_priority)
     : A2dpCodecConfig(BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE,
@@ -594,7 +612,11 @@ A2dpCodecConfigAptxAdaptive::A2dpCodecConfigAptxAdaptive(btav_a2dp_codec_priorit
   // Compute the local capability
   log::info("A2dpCodecConfigAptxAdaptive");
   log::debug("BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE");
-  if (A2DP_Get_Aptx_AdaptiveR2_1_Supported()) {
+  if (A2DP_Get_Aptx_AdaptiveR2_2_Supported()) {
+    log::debug("A2DP_Get_Aptx_AdaptiveR2_2_Supported");
+    a2dp_aptx_adaptive_caps = a2dp_aptx_adaptive_r2_2_offload_caps;
+    a2dp_aptx_adaptive_default_config = a2dp_aptx_adaptive_r2_1_default_offload_config;
+  } else if (A2DP_Get_Aptx_AdaptiveR2_1_Supported()) {
     log::debug("A2DP_Get_Aptx_AdaptiveR2_1_Supported");
     a2dp_aptx_adaptive_caps = a2dp_aptx_adaptive_r2_1_offload_caps;
     a2dp_aptx_adaptive_default_config = a2dp_aptx_adaptive_r2_1_default_offload_config;
@@ -836,6 +858,7 @@ tA2DP_STATUS A2dpCodecConfigAptxAdaptive::setCodecConfig(const uint8_t* p_peer_c
   tA2DP_APTX_ADAPTIVE_CIE result_config_cie;
   uint8_t sampleRate;
   uint8_t channelMode;
+  uint8_t default_sample_rate = a2dp_aptx_adaptive_default_config.sampleRate;
 
   uint8_t sink_byte_17th = 0x00, src_byte_17th = 0x00, byte_negotiated_17th = 0x00;
   // Save the internal state
@@ -879,25 +902,22 @@ tA2DP_STATUS A2dpCodecConfigAptxAdaptive::setCodecConfig(const uint8_t* p_peer_c
                            ((sink_byte_17th & src_byte_17th) & 0x0F);
     log::info("Sink byte: 0x{:x}, src byte: 0x{:x}, byte negotiated: 0x{:x}",
                        sink_byte_17th, src_byte_17th, byte_negotiated_17th);
-    if (A2DP_Get_Aptx_AdaptiveR2_2_Supported()) {
+    if (a2dp_aptx_adaptive_caps.aptx_data.aptx_adaptive_sup_features &
+        A2DP_APTX_ADAPTIVE_SOURCE_ENCODER_R2_2_SUPPORTED) {
       log::info("Select Aptx Adaptive R2.2 config");
       result_config_cie.aptx_data = a2dp_aptx_adaptive_r2_2_offload_caps.aptx_data;
-      if ((sink_info_cie.aptx_data.aptx_adaptive_sup_features &
-           APTX_ADAPTIVE_SINK_R2_2_SUPPORT_CAP) &&
-          (sink_info_cie.aptx_data.cap_ext_ver_num == A2DP_APTX_ADAPTIVE_CAP_EXT_VER_NUM)) {
+      if (sink_supports_r2_2(sink_info_cie)) {
         log::info("Sink supports R2.2 decoder");
         result_config_cie.aptx_data.aptx_adaptive_sup_features =
                 (sink_info_cie.aptx_data.aptx_adaptive_sup_features & 0xFFFFFF00) |
                 byte_negotiated_17th;
-        a2dp_aptx_adaptive_caps.sampleRate |= A2DP_APTX_ADAPTIVE_SAMPLERATE_44100;
-        a2dp_aptx_adaptive_default_config.sampleRate = A2DP_APTX_ADAPTIVE_SAMPLERATE_44100;
+        // Lossless is only available at 44.1 kHz.
+        default_sample_rate = A2DP_APTX_ADAPTIVE_SAMPLERATE_44100;
         codec_config_.codec_specific_3 &= ~(int64_t)APTX_ADAPTIVE_R2_2_SUPPORT_MASK;
         codec_config_.codec_specific_3 |= (int64_t)APTX_ADAPTIVE_R2_2_SUPPORT_AVAILABLE;
       } else {
         log::info("Sink doesn't support R2.2 decoder, limit local sample rate caps");
         log::info("Sink supports R2.x decoder");
-        a2dp_aptx_adaptive_caps.sampleRate &= ~A2DP_APTX_ADAPTIVE_SAMPLERATE_44100;
-        a2dp_aptx_adaptive_default_config.sampleRate = A2DP_APTX_ADAPTIVE_SAMPLERATE_48000;
         result_config_cie.aptx_data.aptx_adaptive_sup_features =
                 (sink_info_cie.aptx_data.aptx_adaptive_sup_features & 0xFFFFFF00) |
                 byte_negotiated_17th;
@@ -921,7 +941,7 @@ tA2DP_STATUS A2dpCodecConfigAptxAdaptive::setCodecConfig(const uint8_t* p_peer_c
   }
 
   // Select the sample frequency
-  sampleRate = a2dp_aptx_adaptive_caps.sampleRate & sink_info_cie.sampleRate;
+  sampleRate = source_sample_rates(sink_info_cie) & sink_info_cie.sampleRate;
   log::debug("Sample rate: source caps = 0x{:x} "
               "sink info = 0x{:x}",
               a2dp_aptx_adaptive_caps.sampleRate,
@@ -988,9 +1008,8 @@ tA2DP_STATUS A2dpCodecConfigAptxAdaptive::setCodecConfig(const uint8_t* p_peer_c
     }
 
     // No user preference - try the default config
-    if (select_best_sample_rate(
-                a2dp_aptx_adaptive_default_config.sampleRate & sink_info_cie.sampleRate,
-                &result_config_cie, &codec_config_)) {
+    if (select_best_sample_rate(default_sample_rate & sampleRate, &result_config_cie,
+                                &codec_config_)) {
       break;
     }
 
@@ -1240,7 +1259,7 @@ bool A2dpCodecConfigAptxAdaptive::setPeerCodecCapabilities(const uint8_t* p_peer
   }
 
   // Compute the selectable Sampling Rate
-  sampleRate = p_saved_aptx_ad_caps->sampleRate & sink_info_cie.sampleRate;
+  sampleRate = source_sample_rates(sink_info_cie) & sink_info_cie.sampleRate;
   if (sampleRate & A2DP_APTX_ADAPTIVE_SAMPLERATE_44100) {
     codec_selectable_capability_.sample_rate |= BTAV_A2DP_CODEC_SAMPLE_RATE_44100;
   }
