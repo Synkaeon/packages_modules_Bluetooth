@@ -1584,10 +1584,6 @@ void l2cu_release_ccb(tL2C_CCB* p_ccb) {
     }
   }
 
-  if (p_rcb && (p_rcb->psm != p_rcb->real_psm)) {
-    get_security_client_interface().BTM_SecClrServiceByPsm(p_rcb->psm);
-  }
-
   /* Free the timer */
   alarm_free(p_ccb->l2c_ccb_timer);
   p_ccb->l2c_ccb_timer = nullptr;
@@ -1785,6 +1781,10 @@ tL2C_RCB* l2cu_allocate_ble_rcb(uint16_t psm) {
  *
  ******************************************************************************/
 void l2cu_release_rcb(tL2C_RCB* p_rcb) {
+  // A disconnect response can arrive after this block and virtual PSM are reused.
+  if (p_rcb->psm != p_rcb->real_psm) {
+    get_security_client_interface().BTM_SecClrServiceByPsm(p_rcb->psm);
+  }
   p_rcb->in_use = false;
   p_rcb->psm = 0;
 }
@@ -1800,8 +1800,7 @@ void l2cu_release_rcb(tL2C_RCB* p_rcb) {
  ******************************************************************************/
 void l2cu_release_ble_rcb(tL2C_RCB* p_rcb) {
   stack::l2cap::get_interface().L2CA_FreeLePSM(p_rcb->psm);
-  p_rcb->in_use = false;
-  p_rcb->psm = 0;
+  l2cu_release_rcb(p_rcb);
 }
 
 /*******************************************************************************

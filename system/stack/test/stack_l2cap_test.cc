@@ -100,6 +100,8 @@ protected:
 
   void TearDown() override {
     com_android_bluetooth_flags_reset_flags();
+    // A test may leave its own mock installed when an assertion ends it early.
+    reset_mock_security_client_interface();
 
     for (auto lcb : configured_lcbs_) {
       l2cu_release_lcb(lcb);
@@ -191,6 +193,125 @@ protected:
     return p_lcb;
   }
 };
+
+static tL2CAP_APPL_INFO OutgoingOnlyApplInfo() {
+  return {
+          .pL2CA_ConnectInd_Cb = nullptr,
+          .pL2CA_ConnectCfm_Cb = [](uint16_t, tL2CAP_CONN) {},
+          .pL2CA_ConfigInd_Cb = [](uint16_t, tL2CAP_CFG_INFO*) {},
+          .pL2CA_ConfigCfm_Cb = [](uint16_t, uint16_t, tL2CAP_CFG_INFO*) {},
+          .pL2CA_DisconnectInd_Cb = [](uint16_t, bool) {},
+          .pL2CA_DisconnectCfm_Cb = [](uint16_t, tL2CAP_CONN) {},
+          .pL2CA_DataInd_Cb = [](uint16_t, BT_HDR*) {},
+          .pL2CA_CongestionStatus_Cb = [](uint16_t, bool) {},
+          .pL2CA_TxComplete_Cb = [](uint16_t, uint16_t) {},
+          .pL2CA_Error_Cb = [](uint16_t, tL2CAP_CONN) {},
+          .pL2CA_CreditBasedConnectInd_Cb = nullptr,
+          .pL2CA_CreditBasedConnectCfm_Cb = nullptr,
+          .pL2CA_CreditBasedReconfigCompleted_Cb = nullptr,
+          .pL2CA_CreditBasedCollisionInd_Cb = nullptr,
+  };
+}
+
+static uint16_t RegisterClient(uint16_t psm) {
+  return L2CA_RegisterWithSecurity(psm, OutgoingOnlyApplInfo(), false, nullptr, 0, 0,
+                                   BTM_SEC_OUT_ENCRYPT);
+}
+
+TEST_F(StackL2capTest, L2CA_Register_OutgoingOnlyKeepsRegisteredPsm) {
+  ASSERT_EQ(RegisterAttServer(), BT_PSM_ATT);
+  const auto owner_connect_ind = l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb;
+
+  MockSecurityClientInterface sec_client;
+  set_security_client_interface(sec_client);
+  EXPECT_CALL(sec_client, BTM_SetSecurityLevel(_, _, _, _, BT_PSM_ATT, _, _)).Times(0);
+  EXPECT_CALL(sec_client, BTM_SetSecurityLevel(false, _, _, BTM_SEC_OUT_ENCRYPT, 0x1002, _, _));
+
+  const uint16_t vpsm = RegisterClient(BT_PSM_ATT);
+  EXPECT_EQ(vpsm, 0x1002);
+  ASSERT_NE(l2cu_find_rcb_by_psm(vpsm), nullptr);
+  EXPECT_EQ(l2cu_find_rcb_by_psm(vpsm)->real_psm, BT_PSM_ATT);
+  ASSERT_NE(l2cu_find_rcb_by_psm(BT_PSM_ATT), nullptr);
+  EXPECT_EQ(l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb, owner_connect_ind);
+
+  L2CA_Deregister(vpsm);
+
+  EXPECT_EQ(l2cu_find_rcb_by_psm(vpsm), nullptr);
+  ASSERT_NE(l2cu_find_rcb_by_psm(BT_PSM_ATT), nullptr);
+  EXPECT_EQ(l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb, owner_connect_ind);
+}
+
+TEST_F(StackL2capTest, LateDisconnectKeepsReusedVirtualPsmSecurity) {
+  ASSERT_EQ(RegisterAttServer(), BT_PSM_ATT);
+  const uint16_t vpsm = RegisterClient(BT_PSM_ATT);
+  ASSERT_NE(vpsm, 0);
+  auto* ccb = l2cu_allocate_ccb(nullptr, 0);
+  ASSERT_NE(ccb, nullptr);
+  ccb->p_rcb = l2cu_find_rcb_by_psm(vpsm);
+  ASSERT_NE(ccb->p_rcb, nullptr);
+  ccb->chnl_state = CST_W4_L2CAP_DISCONNECT_RSP;
+  L2CA_Deregister(vpsm);
+
+  MockSecurityClientInterface sec_client;
+  set_security_client_interface(sec_client);
+  EXPECT_CALL(sec_client, BTM_SetSecurityLevel(false, _, _, BTM_SEC_OUT_ENCRYPT, vpsm, _, _));
+  ASSERT_EQ(RegisterClient(0x1001), vpsm);
+  ASSERT_EQ(l2cu_find_rcb_by_psm(vpsm), ccb->p_rcb);
+  EXPECT_CALL(sec_client, BTM_SecClrServiceByPsm(vpsm)).Times(0);
+  l2cu_release_ccb(ccb);
+}
+
+TEST_F(StackL2capTest, L2CA_Register_TwoOutgoingOnlyClientsKeepRegisteredPsm) {
+  ASSERT_EQ(RegisterAttServer(), BT_PSM_ATT);
+  const auto owner_connect_ind = l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb;
+
+  for (bool first_closes_first : {true, false}) {
+    const uint16_t first = RegisterClient(BT_PSM_ATT);
+    const uint16_t second = RegisterClient(BT_PSM_ATT);
+    ASSERT_NE(first, BT_PSM_ATT);
+    ASSERT_NE(second, BT_PSM_ATT);
+    ASSERT_NE(first, second);
+
+    L2CA_Deregister(first_closes_first ? first : second);
+    L2CA_Deregister(first_closes_first ? second : first);
+
+    ASSERT_NE(l2cu_find_rcb_by_psm(BT_PSM_ATT), nullptr);
+    EXPECT_EQ(l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb, owner_connect_ind);
+  }
+}
+
+TEST_F(StackL2capTest, L2CA_Register_SecondOutgoingOnlyClientOfUnregisteredPsm) {
+  constexpr uint16_t kPsm = 0x0025;
+
+  const uint16_t first = RegisterClient(kPsm);
+  ASSERT_EQ(first, kPsm);
+  const uint16_t second = RegisterClient(kPsm);
+  ASSERT_NE(second, 0);
+  ASSERT_NE(second, kPsm);
+  ASSERT_NE(l2cu_find_rcb_by_psm(second), nullptr);
+  EXPECT_EQ(l2cu_find_rcb_by_psm(second)->real_psm, kPsm);
+
+  L2CA_Deregister(first);
+
+  EXPECT_NE(l2cu_find_rcb_by_psm(second), nullptr);
+}
+
+TEST_F(StackL2capTest, L2CA_Register_NoFreeBlockLeavesRegisteredPsm) {
+  ASSERT_EQ(RegisterAttServer(), BT_PSM_ATT);
+  const auto owner_connect_ind = l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb;
+  for (int i = 1; i < MAX_L2CAP_CLIENTS; i++) {
+    ASSERT_NE(RegisterClient(BT_PSM_ATT), 0);
+  }
+
+  MockSecurityClientInterface sec_client;
+  set_security_client_interface(sec_client);
+  EXPECT_CALL(sec_client, BTM_SetSecurityLevel(_, _, _, _, _, _, _)).Times(0);
+
+  EXPECT_EQ(RegisterClient(BT_PSM_ATT), 0);
+
+  ASSERT_NE(l2cu_find_rcb_by_psm(BT_PSM_ATT), nullptr);
+  EXPECT_EQ(l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb, owner_connect_ind);
+}
 
 TEST_F(StackL2capTest, l2cble_process_data_length_change_event) {
   l2cb.lcb_pool[0].tx_data_len = 0xdead;

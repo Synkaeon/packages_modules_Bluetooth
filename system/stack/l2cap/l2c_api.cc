@@ -63,7 +63,11 @@ uint16_t L2CA_RegisterWithSecurity(uint16_t psm, const tL2CAP_APPL_INFO& p_cb_in
                                    uint16_t sec_level) {
   auto ret = L2CA_Register(psm, p_cb_info, enable_snoop, p_ertm_info, my_mtu, required_remote_mtu,
                            sec_level);
-  get_security_client_interface().BTM_SetSecurityLevel(false, "", 0, sec_level, psm, 0, 0);
+  /* Keyed like the registration, which may be a "virtual" PSM. A failed one must not change the
+   * record of whoever holds the PSM. */
+  if (ret != 0) {
+    get_security_client_interface().BTM_SetSecurityLevel(false, "", 0, sec_level, ret, 0, 0);
+  }
   return ret;
 }
 
@@ -97,7 +101,8 @@ static const bool enforce_assert = check_l2cap_credit();
  *
  * Returns          PSM to use or zero if error. Typically, the PSM returned
  *                  is the same as was passed in, but for an outgoing-only
- *                  connection to a dynamic PSM, a "virtual" PSM is returned
+ *                  connection to a dynamic PSM, or to a PSM that is already
+ *                  registered, a "virtual" PSM is returned
  *                  and should be used in the calls to L2CA_ConnectReq(),
  *                  L2CA_ErtmConnectReq() and L2CA_Deregister()
  *
@@ -133,8 +138,10 @@ uint16_t L2CA_Register(uint16_t psm, const tL2CAP_APPL_INFO& p_cb_info, bool ena
   }
 
   /* Check if this is a registration for an outgoing-only connection to */
-  /* a dynamic PSM. If so, allocate a "virtual" PSM for the app to use. */
-  if ((psm >= 0x1001) && (p_cb_info.pL2CA_ConnectInd_Cb == nullptr)) {
+  /* a dynamic PSM or to one that is already registered, which must stay */
+  /* with its owner. If so, allocate a "virtual" PSM for the app to use. */
+  if ((p_cb_info.pL2CA_ConnectInd_Cb == nullptr) &&
+      ((psm >= 0x1001) || (l2cu_find_rcb_by_psm(psm) != nullptr))) {
     for (vpsm = 0x1002; vpsm < 0x8000; vpsm += 2) {
       p_rcb = l2cu_find_rcb_by_psm(vpsm);
       if (p_rcb == nullptr) {
