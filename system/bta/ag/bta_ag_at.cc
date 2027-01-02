@@ -28,9 +28,13 @@
 #include <bluetooth/log.h>
 #include <com_android_bluetooth_flags.h>
 
+#include <algorithm>
+#include <charconv>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <string_view>
+#include <system_error>
 
 #include "bta/ag/bta_ag_int.h"
 #include "bta/include/utl.h"
@@ -183,6 +187,46 @@ static void bta_ag_process_at(tBTA_AG_AT_CB* p_cb, char* p_end) {
 
 /******************************************************************************
  *
+ * Function         bta_ag_at_parse_unterminated_battery
+ *
+ * Description      Handle an Apple battery report that has no closing CR.
+ *                  Recent AirPods firmware sends it this way, waits 10 s for
+ *                  the reply and then closes the RFCOMM channel. It also
+ *                  reports 0-100 instead of 0-9, so convert the value to the
+ *                  range that the vendor specific command handler expects.
+ *
+ *
+ * Returns          void
+ *
+ *****************************************************************************/
+static void bta_ag_at_parse_unterminated_battery(tBTA_AG_AT_CB* p_cb) {
+  static constexpr std::string_view kBatteryReport = "AT+IPHONEACCEV=1,1,";
+
+  std::string_view cmd(p_cb->p_cmd_buf, p_cb->cmd_pos);
+  if (!cmd.starts_with(kBatteryReport)) {
+    return;
+  }
+
+  std::string_view value = cmd.substr(kBatteryReport.size());
+  int percent = 0;
+  auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), percent);
+  if (error != std::errc() || end != value.data() + value.size() || percent < 0 || percent > 100) {
+    return;
+  }
+
+  char* p_end = p_cb->p_cmd_buf + kBatteryReport.size();
+  *p_end++ = '0' + std::max((percent + 5) / 10 - 1, 0);
+  *p_end = 0;
+
+  char* p_save = p_cb->p_cmd_buf;
+  p_cb->p_cmd_buf += 2;
+  bta_ag_process_at(p_cb, p_end);
+  p_cb->p_cmd_buf = p_save;
+  p_cb->cmd_pos = 0;
+}
+
+/******************************************************************************
+ *
  * Function         bta_ag_at_parse
  *
  * Description      Parse AT commands.  This function will take the input
@@ -208,6 +252,11 @@ void bta_ag_at_parse(tBTA_AG_AT_CB* p_cb, char* p_buf, uint16_t len) {
       if ((p_cb->cmd_pos == 0) && (p_buf[i] == 0)) {
         i++;
         continue;
+      }
+
+      /* The next command can follow an unterminated battery report in the same data. */
+      if (p_buf[i] == 'A' || p_buf[i] == 'a') {
+        bta_ag_at_parse_unterminated_battery(p_cb);
       }
 
       p_cb->p_cmd_buf[p_cb->cmd_pos] = p_buf[i++];
@@ -256,4 +305,6 @@ void bta_ag_at_parse(tBTA_AG_AT_CB* p_cb, char* p_buf, uint16_t len) {
       p_cb->cmd_pos = 0;
     }
   }
+
+  bta_ag_at_parse_unterminated_battery(p_cb);
 }

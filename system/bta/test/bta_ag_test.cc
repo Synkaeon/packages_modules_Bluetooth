@@ -26,6 +26,7 @@
 #include <future>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include "bta/ag/bta_ag_at.h"
 #include "bta/ag/bta_ag_int.h"
@@ -50,6 +51,7 @@
 #define TEST_BT com::android::bluetooth::flags
 
 using ::testing::_;
+using ::testing::ElementsAre;
 using ::testing::MockFunction;
 using ::testing::NiceMock;
 using ::testing::Return;
@@ -518,6 +520,90 @@ TEST_F_WITH_FLAGS(BtaAgTest, bta_ag_at_parse_InvalidCommandPrefix,
   bta_ag_at_init(&p_scb->at_cb);
   bta_ag_at_parse(&p_scb->at_cb, p_buf, strlen(p_buf));
   ASSERT_TRUE(invoked_p_err_cback);
+}
+
+class BtaAgAtParseTest : public BtaAgTest {
+protected:
+  void SetUp() override {
+    BtaAgTest::SetUp();
+    commands.clear();
+    at_cb.p_at_tbl = kNoCommands;
+    at_cb.p_user = &bta_ag_cb.scb[0];
+    at_cb.cmd_max_len = BTA_AG_CMD_MAX;
+    at_cb.p_err_cback = [](tBTA_AG_SCB* /*p_scb*/, bool unknown, const char* p_arg) {
+      ASSERT_TRUE(unknown);
+      commands.emplace_back(p_arg);
+    };
+    bta_ag_at_init(&at_cb);
+  }
+
+  void TearDown() override {
+    bta_ag_at_reinit(&at_cb);
+    BtaAgTest::TearDown();
+  }
+
+  void Parse(std::string data) { bta_ag_at_parse(&at_cb, data.data(), data.size()); }
+
+  static constexpr tBTA_AG_AT_CMD kNoCommands[] = {{"", 0, 0, 0, 0, 0}};
+  tBTA_AG_AT_CB at_cb = {};
+  inline static std::vector<std::string> commands;
+};
+
+TEST_F(BtaAgAtParseTest, unterminated_battery_report_is_handled) {
+  Parse("AT+IPHONEACCEV=1,1,83");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,7"));
+
+  // The next command must not be appended to the battery report
+  Parse("AT+TEST=2\r");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,7", "+TEST=2"));
+}
+
+TEST_F(BtaAgAtParseTest, unterminated_battery_report_follows_other_command) {
+  Parse("AT+TEST=2\rAT+IPHONEACCEV=1,1,96");
+  ASSERT_THAT(commands, ElementsAre("+TEST=2", "+IPHONEACCEV=1,1,9"));
+}
+
+TEST_F(BtaAgAtParseTest, unterminated_battery_report_precedes_other_command) {
+  Parse("AT+IPHONEACCEV=1,1,83AT+TEST=2\r");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,7", "+TEST=2"));
+}
+
+TEST_F(BtaAgAtParseTest, unterminated_battery_report_precedes_lowercase_command) {
+  Parse("AT+IPHONEACCEV=1,1,83at+TEST=2\r");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,7", "+TEST=2"));
+}
+
+TEST_F(BtaAgAtParseTest, late_terminator_does_not_repeat_battery_report) {
+  Parse("AT+IPHONEACCEV=1,1,83");
+  Parse("\r");
+  Parse("AT+TEST=2\r");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,7", "+TEST=2"));
+}
+
+TEST_F(BtaAgAtParseTest, unterminated_battery_report_is_converted_from_percent) {
+  for (const char* value : {"0", "5", "14", "15", "25", "100"}) {
+    Parse(std::string("AT+IPHONEACCEV=1,1,") + value);
+  }
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,0", "+IPHONEACCEV=1,1,0",
+                                    "+IPHONEACCEV=1,1,0", "+IPHONEACCEV=1,1,1",
+                                    "+IPHONEACCEV=1,1,2", "+IPHONEACCEV=1,1,9"));
+}
+
+TEST_F(BtaAgAtParseTest, terminated_battery_report_is_unchanged) {
+  Parse("AT+IPHONEACCEV=1,1,5\r");
+  Parse("AT+IPHONEACCEV=2,1,5,2,0\r");
+  ASSERT_THAT(commands, ElementsAre("+IPHONEACCEV=1,1,5", "+IPHONEACCEV=2,1,5,2,0"));
+}
+
+TEST_F(BtaAgAtParseTest, other_partial_commands_wait_for_the_rest) {
+  Parse("AT+IPHONEACCEV=1,1,");
+  Parse("5\r");
+  Parse("AT+TEST=");
+  Parse("2\r");
+  Parse("AT+IPHONEACCEV=1,1,101");
+  Parse("\r");
+  ASSERT_THAT(commands,
+              ElementsAre("+IPHONEACCEV=1,1,5", "+TEST=2", "+IPHONEACCEV=1,1,101"));
 }
 
 class BtaAgCmdAtHfpCbackTest : public BtaAgTest {
