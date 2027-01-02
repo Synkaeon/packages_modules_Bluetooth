@@ -65,6 +65,9 @@ class A2dpCodecConfig {
     private @CodecPriority int mA2dpSourceCodecPriorityLhdcv3 =
             BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT;
 
+    private @CodecPriority int mA2dpSourceCodecPriorityAacEld =
+            BluetoothCodecConfig.CODEC_PRIORITY_DISABLED;
+
     private BluetoothCodecConfig[] mCodecConfigOffloading = new BluetoothCodecConfig[0];
 
     A2dpCodecConfig(
@@ -345,8 +348,19 @@ class A2dpCodecConfig {
             mA2dpSourceCodecPriorityLhdcv3 = value;
         }
 
+        // AAC-ELD is encoded in software and needs a matching audio format, so a device enables
+        // it by setting a priority.
+        value =
+                SystemProperties.getInt(
+                        "bluetooth.a2dp.source.aac_eld_priority.config",
+                        BluetoothCodecConfig.CODEC_PRIORITY_DISABLED);
+        if ((value >= BluetoothCodecConfig.CODEC_PRIORITY_DISABLED)
+                && (value < BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)) {
+            mA2dpSourceCodecPriorityAacEld = value;
+        }
+
         BluetoothCodecConfig codecConfig;
-        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[8];
+        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[9];
         codecConfig =
                 new BluetoothCodecConfig.Builder()
                         .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
@@ -399,6 +413,14 @@ class A2dpCodecConfig {
                         .setCodecPriority(mA2dpSourceCodecPriorityLhdcv3)
                         .build();
         codecConfigArray[7] = codecConfig;
+        codecConfig =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(
+                                new BluetoothCodecType(
+                                        9, BluetoothCodecType.CODEC_ID_AAC_ELD, "AAC-ELD"))
+                        .setCodecPriority(mA2dpSourceCodecPriorityAacEld)
+                        .build();
+        codecConfigArray[8] = codecConfig;
 
         return codecConfigArray;
     }

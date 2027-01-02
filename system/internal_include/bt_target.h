@@ -527,7 +527,8 @@
 
 /* Number of simultaneous stream endpoints. */
 #ifndef AVDT_NUM_SEPS
-#define AVDT_NUM_SEPS 12
+// Cover the 10 built-in source indices and four provider extension indices.
+#define AVDT_NUM_SEPS 14
 #endif
 
 /* Number of transport channels setup by AVDT for all media streams */

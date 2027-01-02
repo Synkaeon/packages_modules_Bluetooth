@@ -475,6 +475,16 @@ public class BluetoothCodecConfigTest {
     }
 
     @Test
+    public void createFromId_aacEldIsDistinctFromAac() {
+        BluetoothCodecType aacEld =
+                BluetoothCodecType.createFromId(BluetoothCodecType.CODEC_ID_AAC_ELD);
+        assertThat(aacEld).isNotNull();
+        assertThat(aacEld.getCodecName()).isEqualTo("AAC-ELD");
+        assertThat(aacEld).isNotEqualTo(
+                BluetoothCodecType.createFromType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC));
+    }
+
+    @Test
     public void testBluetoothCodecConfig_different_code_specific_2() {
         BluetoothCodecConfig bcc1 =
                 buildBluetoothCodecConfig(

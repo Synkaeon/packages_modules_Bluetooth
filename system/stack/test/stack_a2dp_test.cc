@@ -19,6 +19,8 @@
 #include <dlfcn.h>
 #include <gtest/gtest.h>
 
+#include <array>
+#include <cstring>
 #include <set>
 #include <vector>
 
@@ -27,6 +29,7 @@
 #include "stack/include/a2dp_codec_api.h"
 #include "stack/include/a2dp_sbc.h"
 #include "stack/include/a2dp_vendor.h"
+#include "stack/include/a2dp_vendor_aac_eld.h"
 #include "stack/include/a2dp_vendor_opus_constants.h"
 #include "stack/include/bt_hdr.h"
 
@@ -265,6 +268,9 @@ protected:
           break;
         case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5:
         case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3:
+          supported = true;
+          break;
+        case BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD:
           supported = true;
           break;
         case BTAV_A2DP_CODEC_INDEX_SINK_SBC:
@@ -765,6 +771,7 @@ TEST_F(StackA2dpTest, test_a2dp_codec_index_str) {
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_AAC), "AAC");
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_OPUS), "Opus");
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SINK_OPUS), "Opus SINK");
+  EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD), "AAC-ELD");
 
   // Test that the unknown codec string has not changed
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_MAX), "UNKNOWN CODEC INDEX");
@@ -1022,4 +1029,188 @@ TEST_F(A2dpCodecConfigTest, init) {
 
   const std::list<A2dpCodecConfig*> orderedSinkCodecs = codecs.orderedSinkCodecs();
   EXPECT_FALSE(orderedSinkCodecs.empty());
+}
+
+namespace {
+
+// Captured sink capability: mono and stereo, VBR flag, 256000 bps ceiling.
+constexpr std::array<uint8_t, AVDT_CODEC_SIZE> kAacEldSinkCapability = {
+        0x10, 0x00, 0xff, 0x4c, 0x00, 0x00, 0x00, 0x01, 0x80,
+        0x00, 0x80, 0x00, 0x8c, 0x00, 0x83, 0xe8, 0x00};
+
+// Baseline configuration: stereo CBR at 192000 bps.
+constexpr std::array<uint8_t, AVDT_CODEC_SIZE> kAacEldConfiguration = {
+        0x10, 0x00, 0xff, 0x4c, 0x00, 0x00, 0x00, 0x01, 0x80,
+        0x00, 0x80, 0x00, 0x84, 0x00, 0x02, 0xee, 0x00};
+
+}  // namespace
+
+TEST_F(A2dpCodecConfigTest, aac_eld_configuration) {
+  constexpr auto kIndex = BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD;
+  A2dpCodecs codecs(std::vector<btav_a2dp_codec_config_t>{});
+  ASSERT_TRUE(codecs.init());
+
+  AvdtpSepConfig sep{};
+  std::memset(sep.codec_info, 0xff, sizeof(sep.codec_info));
+  ASSERT_TRUE(A2DP_InitCodecConfig(kIndex, &sep));
+  auto vbr_configuration = kAacEldSinkCapability;
+  vbr_configuration[12] = 0x84;  // Stereo only.
+  EXPECT_EQ(std::memcmp(sep.codec_info, vbr_configuration.data(), sizeof(sep.codec_info)), 0);
+  EXPECT_TRUE(A2DP_IsSourceCodecValid(sep.codec_info));
+  EXPECT_TRUE(A2DP_IsPeerSinkCodecValid(kAacEldSinkCapability.data()));
+  EXPECT_FALSE(A2DP_IsPeerSourceCodecValid(kAacEldSinkCapability.data()));
+  ASSERT_EQ(A2DP_SourceCodecIndex(kAacEldSinkCapability.data()), kIndex);
+  EXPECT_STREQ(A2DP_CodecName(sep.codec_info), "AAC-ELD");
+  EXPECT_TRUE(A2DP_CodecTypeEquals(sep.codec_info, kAacEldSinkCapability.data()));
+  EXPECT_FALSE(A2DP_CodecEquals(sep.codec_info, kAacEldSinkCapability.data()));
+
+  auto* codec = codecs.findSourceCodecConfig(kAacEldSinkCapability.data());
+  ASSERT_NE(codec, nullptr);
+  EXPECT_EQ(static_cast<uint64_t>(codec->codecId()), 0x8001004cffULL);
+  ASSERT_TRUE(codecs.setPeerSinkCodecCapabilities(kAacEldSinkCapability.data()));
+  const auto selectable = codec->getCodecSelectableCapability();
+  EXPECT_EQ(selectable.sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+  EXPECT_EQ(selectable.bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16);
+  EXPECT_EQ(selectable.channel_mode, BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO);
+
+  std::array<uint8_t, AVDT_CODEC_SIZE> result;
+  result.fill(0xff);
+  ASSERT_TRUE(codecs.setCodecConfig(kAacEldSinkCapability.data(), true, result.data(), true));
+  ASSERT_TRUE(A2DP_VendorAdjustCodecAacEld(result.data()));
+  EXPECT_EQ(result, vbr_configuration);
+  EXPECT_EQ(codec->getTrackBitRate(), 256000);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(result.data()), 48000);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(result.data()), 16);
+  EXPECT_EQ(A2DP_GetTrackChannelCount(result.data()), 2);
+  EXPECT_NE(A2DP_GetEncoderInterface(result.data()), nullptr);
+  EXPECT_TRUE(A2DP_UsesRtpHeader(false, result.data()));
+  EXPECT_FALSE(codec->useRtpHeaderMarkerBit());
+
+  const uint32_t scratch_timestamp = 1440;
+  uint8_t scratch[sizeof(scratch_timestamp)];
+  std::memcpy(scratch, &scratch_timestamp, sizeof(scratch_timestamp));
+  uint32_t timestamp = 0;
+  ASSERT_TRUE(A2DP_GetPacketTimestamp(result.data(), scratch, &timestamp));
+  EXPECT_EQ(timestamp, scratch_timestamp);
+  BT_HDR packet{};
+  packet.offset = 16;
+  packet.len = 244;
+  EXPECT_TRUE(A2DP_BuildCodecHeader(result.data(), &packet, 1));
+  EXPECT_EQ(packet.offset, 16);
+  EXPECT_EQ(packet.len, 244);
+
+  auto cbr_capability = kAacEldSinkCapability;
+  cbr_capability[14] &= 0x7f;
+  ASSERT_TRUE(codecs.setCodecConfig(cbr_capability.data(), true, result.data(), true));
+  EXPECT_EQ(result, kAacEldConfiguration);
+  EXPECT_EQ(codec->getTrackBitRate(), 192000);
+
+  auto limited_capability = kAacEldSinkCapability;
+  limited_capability[14] = 0x81;
+  limited_capability[15] = 0xf4;  // 128000 bps.
+  ASSERT_TRUE(codecs.setCodecConfig(limited_capability.data(), true, result.data(), true));
+  auto limited_configuration = vbr_configuration;
+  limited_configuration[14] = 0x81;
+  limited_configuration[15] = 0xf4;
+  EXPECT_EQ(result, limited_configuration);
+  EXPECT_EQ(codec->getTrackBitRate(), 128000);
+
+  // A supported peer configuration keeps its chosen bitrate and ignores stack padding.
+  limited_configuration[15] = 0x77;  // 96000 bps.
+  auto padded_peer_configuration = limited_configuration;
+  padded_peer_configuration.back() = 0xff;
+  ASSERT_TRUE(codecs.setCodecConfig(padded_peer_configuration.data(), false, result.data(), true));
+  EXPECT_TRUE(A2DP_CodecEquals(padded_peer_configuration.data(), result.data()));
+  EXPECT_FALSE(A2DP_CodecEquals(kAacEldConfiguration.data(), result.data()));
+  EXPECT_EQ(result, limited_configuration);
+  EXPECT_EQ(codec->getTrackBitRate(), 96000);
+}
+
+TEST_F(A2dpCodecConfigTest, aac_eld_selects_48khz_from_multiple_frequencies) {
+  A2dpCodecConfigAacEldSource codec(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+  auto capability = kAacEldSinkCapability;
+  capability[11] = 0x01;  // A second sample rate in addition to 48 kHz.
+  std::array<uint8_t, AVDT_CODEC_SIZE> result{};
+  EXPECT_TRUE(codec.setPeerCodecCapabilities(capability.data()));
+  ASSERT_EQ(codec.setCodecConfig(capability.data(), true, result.data()), A2DP_SUCCESS);
+  EXPECT_EQ(result[11], 0x00);
+  EXPECT_EQ(result[12], 0x84);  // 48 kHz stereo.
+
+  result[11] = capability[11];
+  std::array<uint8_t, AVDT_CODEC_SIZE> unused{};
+  EXPECT_NE(codec.setCodecConfig(result.data(), false, unused.data()), A2DP_SUCCESS);
+}
+
+TEST_F(A2dpCodecConfigTest, aac_eld_rejects_unsupported_peer_info) {
+  A2dpCodecConfigAacEldSource codec(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+  std::array<uint8_t, AVDT_CODEC_SIZE> result{};
+  ASSERT_EQ(codec.setCodecConfig(kAacEldConfiguration.data(), false, result.data()), A2DP_SUCCESS);
+
+  constexpr struct {
+    size_t offset;
+    uint8_t invalid_value;
+  } kInvalidCapabilities[] = {
+          {0, 0x0f}, {0, 0x11},  // Length must be 17 octets including LOSC.
+          {1, 0x01}, {2, 0x02},  // Media type and codec type.
+          {3, 0x4d}, {8, 0x00},  // Vendor and codec IDs.
+          {10, 0x00}, {12, 0x4c}, {12, 0x88}, {12, 0x8d},  // Object, rate and channels.
+          {13, 0x01},  // Reserved octet.
+  };
+  for (const auto& mutation : kInvalidCapabilities) {
+    auto capability = kAacEldSinkCapability;
+    capability[mutation.offset] = mutation.invalid_value;
+    EXPECT_FALSE(codec.setPeerCodecCapabilities(capability.data())) << mutation.offset;
+    EXPECT_NE(codec.setCodecConfig(capability.data(), true, result.data()), A2DP_SUCCESS)
+            << mutation.offset;
+  }
+  auto unsupported = kAacEldSinkCapability;
+  unsupported[14] = 0x80;
+  unsupported[15] = 0x00;
+  EXPECT_NE(codec.setCodecConfig(unsupported.data(), true, result.data()), A2DP_SUCCESS);
+
+  unsupported = kAacEldConfiguration;
+  unsupported[12] = 0x8c;
+  EXPECT_NE(codec.setCodecConfig(unsupported.data(), false, result.data()), A2DP_SUCCESS);
+  unsupported = kAacEldConfiguration;
+  unsupported[14] = 0x84;  // VBR peak above 256000 bps.
+  EXPECT_NE(codec.setCodecConfig(unsupported.data(), false, result.data()), A2DP_SUCCESS);
+  unsupported[14] = 0x03;  // CBR above 192000 bps.
+  EXPECT_NE(codec.setCodecConfig(unsupported.data(), false, result.data()), A2DP_SUCCESS);
+  EXPECT_EQ(result, kAacEldConfiguration);
+  EXPECT_EQ(codec.getTrackBitRate(), 192000);
+
+  auto low = kAacEldConfiguration;
+  low[14] = 0;
+  low[15] = 29599 >> 8;
+  low[16] = static_cast<uint8_t>(29599);
+  EXPECT_NE(codec.setCodecConfig(low.data(), false, result.data()), A2DP_SUCCESS);
+  low[16] = static_cast<uint8_t>(29600);
+  EXPECT_EQ(codec.setCodecConfig(low.data(), false, result.data()), A2DP_SUCCESS);
+  EXPECT_EQ(codec.getTrackBitRate(), 29600);
+
+  low[14] = 0x80;
+  EXPECT_NE(codec.setCodecConfig(low.data(), false, result.data()), A2DP_SUCCESS);
+  low[15] = 40000 >> 8;
+  low[16] = static_cast<uint8_t>(40000);
+  EXPECT_EQ(codec.setCodecConfig(low.data(), false, result.data()), A2DP_SUCCESS);
+  EXPECT_EQ(codec.getTrackBitRate(), 40000);
+}
+
+TEST_F(A2dpCodecConfigTest, aac_eld_priority) {
+  A2dpCodecs codecs(std::vector<btav_a2dp_codec_config_t>{});
+  ASSERT_TRUE(codecs.init());
+  auto ordered = codecs.orderedSourceCodecs();
+  ASSERT_FALSE(ordered.empty());
+  const auto* eld = codecs.findSourceCodecConfig(kAacEldSinkCapability.data());
+  const auto* aac = codecs.findSourceCodecConfig(codec_info_aac_sink_capability);
+  ASSERT_NE(eld, nullptr);
+  ASSERT_NE(aac, nullptr);
+  EXPECT_EQ(eld->codecPriority(), static_cast<btav_a2dp_codec_priority_t>(10001));
+  EXPECT_EQ(ordered.front(), eld);
+  EXPECT_GT(eld->codecPriority(), aac->codecPriority());
+
+  A2dpCodecConfigAacEldSource preferred(BTAV_A2DP_CODEC_PRIORITY_HIGHEST);
+  EXPECT_EQ(preferred.codecPriority(), BTAV_A2DP_CODEC_PRIORITY_HIGHEST);
+  A2dpCodecConfigAacEldSource disabled(BTAV_A2DP_CODEC_PRIORITY_DISABLED);
+  EXPECT_EQ(disabled.codecPriority(), BTAV_A2DP_CODEC_PRIORITY_DISABLED);
 }

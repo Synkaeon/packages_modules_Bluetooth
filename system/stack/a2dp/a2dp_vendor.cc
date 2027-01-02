@@ -30,6 +30,8 @@
 #include "hardware/bt_av.h"
 #include "stack/include/a2dp_codec_api.h"
 #include "stack/include/a2dp_constants.h"
+#include "stack/include/a2dp_vendor_aac_eld.h"
+#include "stack/include/a2dp_vendor_aac_eld_constants.h"
 #include "stack/include/a2dp_vendor_aptx.h"
 #include "stack/include/a2dp_vendor_aptx_constants.h"
 #include "stack/include/a2dp_vendor_aptx_hd.h"
@@ -74,6 +76,10 @@ bool A2DP_IsVendorSourceCodecValid(const uint8_t* p_codec_info) {
   }
   if (vendor_id == A2DP_LHDC_VENDOR_ID_V3 && codec_id == A2DP_LHDCV3_CODEC_ID) {
     return A2DP_IsCodecValidLhdcV3(p_codec_info);
+  }
+
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_IsCodecValidAacEld(p_codec_info);
   }
 
   // Add checks based on <vendor_id, codec_id>
@@ -147,6 +153,10 @@ bool A2DP_IsVendorPeerSinkCodecValid(const uint8_t* p_codec_info) {
     return A2DP_IsCodecValidLhdcV3(p_codec_info);
   }
 
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_IsCodecValidAacEld(p_codec_info);
+  }
+
   // Add checks based on <vendor_id, codec_id>
 
   return false;
@@ -199,6 +209,10 @@ bool A2DP_VendorUsesRtpHeader(bool content_protection_enabled, const uint8_t* p_
     return A2DP_VendorUsesRtpHeaderLhdcV3(content_protection_enabled, p_codec_info);
   }
 
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_VendorUsesRtpHeaderAacEld(content_protection_enabled, p_codec_info);
+  }
+
   // Add checks based on <content_protection_enabled, vendor_id, codec_id>
 
   return true;
@@ -247,6 +261,10 @@ bool A2DP_VendorCodecTypeEquals(const uint8_t* p_codec_info_a, const uint8_t* p_
   }
   if (vendor_id_a == A2DP_LHDC_VENDOR_ID_V3 && codec_id_a == A2DP_LHDCV3_CODEC_ID) {
     return A2DP_VendorCodecTypeEqualsLhdcV3(p_codec_info_a, p_codec_info_b);
+  }
+
+  if (vendor_id_a == A2DP_AAC_ELD_VENDOR_ID && codec_id_a == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_VendorCodecTypeEqualsAacEld(p_codec_info_a, p_codec_info_b);
   }
 
   // OPTIONAL: Add extra vendor-specific checks based on the
@@ -303,6 +321,10 @@ bool A2DP_VendorBuildCodecHeader(const uint8_t* p_codec_info, BT_HDR* p_buf,
     return A2DP_VendorBuildCodecHeaderLhdcV3(p_codec_info, p_buf, frames_per_packet);
   }
 
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_VendorBuildCodecHeaderAacEld(p_codec_info, p_buf, frames_per_packet);
+  }
+
   // Add checks based on <vendor_id, codec_id>
 
   return false;
@@ -338,6 +360,10 @@ const tA2DP_ENCODER_INTERFACE* A2DP_VendorGetEncoderInterface(const uint8_t* p_c
   }
   if (vendor_id == A2DP_LHDC_VENDOR_ID_V3 && codec_id == A2DP_LHDCV3_CODEC_ID) {
     return A2DP_VendorGetEncoderInterfaceLhdcV3(p_codec_info);
+  }
+
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_VendorGetEncoderInterfaceAacEld(p_codec_info);
   }
 
   // Add checks based on <vendor_id, codec_id>
@@ -392,6 +418,10 @@ btav_a2dp_codec_index_t A2DP_VendorSourceCodecIndex(const uint8_t* p_codec_info)
     return BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3;
   }
 
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD;
+  }
+
   // Add checks based on <vendor_id, codec_id>
 
   return BTAV_A2DP_CODEC_INDEX_MAX;
@@ -437,6 +467,8 @@ bool A2DP_VendorInitCodecConfig(btav_a2dp_codec_sample_rate_t supported_pcm_samp
       return A2DP_VendorInitCodecConfigLhdcV5(supported_pcm_sample_rates, p_cfg);
     case BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3:
       return A2DP_VendorInitCodecConfigLhdcV3(p_cfg);
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD:
+      return A2DP_VendorInitCodecConfigAacEld(p_cfg);
     // Add a switch statement for each vendor-specific codec
     case BTAV_A2DP_CODEC_INDEX_MAX:
       break;
@@ -478,6 +510,10 @@ std::string A2DP_VendorCodecInfoString(const uint8_t* p_codec_info) {
   }
   if (vendor_id == A2DP_LHDC_VENDOR_ID_V3 && codec_id == A2DP_LHDCV3_CODEC_ID) {
     return A2DP_VendorCodecInfoStringLhdcV3(p_codec_info);
+  }
+
+  if (vendor_id == A2DP_AAC_ELD_VENDOR_ID && codec_id == A2DP_AAC_ELD_CODEC_ID) {
+    return A2DP_VendorCodecInfoStringAacEld(p_codec_info);
   }
 
   // Add checks based on <vendor_id, codec_id>

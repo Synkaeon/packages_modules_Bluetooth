@@ -76,6 +76,10 @@ public final class BluetoothCodecType implements Parcelable {
     @Hide
     public static final long CODEC_ID_LHDCV3 = 0x4c33_053a_ffL;
 
+    /** AAC-ELD codec identifier. See {@link BluetoothCodecType#getCodecId}. */
+    @Hide
+    public static final long CODEC_ID_AAC_ELD = 0x8001_004c_ffL;
+
     @Hide
     @Retention(RetentionPolicy.SOURCE)
     @LongDef({
@@ -88,6 +92,7 @@ public final class BluetoothCodecType implements Parcelable {
         CODEC_ID_OPUS,
         CODEC_ID_LHDCV5,
         CODEC_ID_LHDCV3,
+        CODEC_ID_AAC_ELD,
     })
     public @interface CodecId {}
 
@@ -258,6 +263,10 @@ public final class BluetoothCodecType implements Parcelable {
         if (codecId == CODEC_ID_LHDCV3) {
             return new BluetoothCodecType(
                     BluetoothCodecConfig.SOURCE_CODEC_TYPE_INVALID, CODEC_ID_LHDCV3, "LHDCV3");
+        }
+        if (codecId == CODEC_ID_AAC_ELD) {
+            return new BluetoothCodecType(
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_INVALID, CODEC_ID_AAC_ELD, "AAC-ELD");
         }
         return null;
     }
