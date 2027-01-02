@@ -208,6 +208,25 @@ protected:
   }
 };
 
+TEST_F(StackRfcommTest, outgoing_port_waits_for_release_on_the_same_channel) {
+  auto& port = rfc_cb.port.port[0];
+  port.in_use = true;
+  port.state = PORT_CONNECTION_STATE_CLOSING;
+  port.scn = test_scn;
+  port.bd_addr = test_peer_addr;
+  port.is_server = false;
+  EXPECT_TRUE(PORT_HasOutgoingConnection(test_scn, test_peer_addr));
+  EXPECT_FALSE(PORT_HasOutgoingConnection(test_scn + 1, test_peer_addr));
+  EXPECT_FALSE(PORT_HasOutgoingConnection(test_scn, kRawAddress2));
+
+  port.is_server = true;
+  EXPECT_FALSE(PORT_HasOutgoingConnection(test_scn, test_peer_addr));
+
+  port.is_server = false;
+  port.in_use = false;
+  EXPECT_FALSE(PORT_HasOutgoingConnection(test_scn, test_peer_addr));
+}
+
 TEST_F(StackRfcommTest, test_PORT_IsCollisionDetected) {
   RawAddress test_bd_addr(kRawAddress);
   RawAddress different_bd_addr(kRawAddress2);

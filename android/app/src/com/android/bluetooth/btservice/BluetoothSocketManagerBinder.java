@@ -51,9 +51,25 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
     private static final int LE_COC = 1 << 5;
     private static final int L2CAP_TAP = 1 << 27;
     private static final int L2CAP_PREEMPTIBLE = 1 << 28;
-    // Also mask bits 29 and 30 reserved for local RFCOMM policies.
+    private static final int RFCOMM_HEAD_TRACKER = 1 << 29;
+    private static final int RFCOMM_PREEMPTIBLE = 1 << 30;
     private static final int PRIVATE_FLAGS =
-            LE_COC | L2CAP_TAP | L2CAP_PREEMPTIBLE | (1 << 29) | (1 << 30);
+            LE_COC | L2CAP_TAP | L2CAP_PREEMPTIBLE | RFCOMM_HEAD_TRACKER | RFCOMM_PREEMPTIBLE;
+    // BluetoothSocket uses port -1 for SDP.
+    private static final int RFCOMM_SDP_PORT = -1;
+    private static final int NO_SDP = 1 << 2;
+    private static final ParcelUuid HEAD_TRACKER_UUID =
+            ParcelUuid.fromString("b09d868f-176c-43b2-9510-320f490e91c6");
+    private static final ParcelUuid CONTROL_UUID =
+            ParcelUuid.fromString("2e73a4ad-332d-41fc-90e2-16bef06523f2");
+    private static final ParcelUuid LEGACY_UUID =
+            ParcelUuid.fromString("00001102-0000-1000-8000-00805f9b34fd");
+    private static final ParcelUuid SERIAL_UUID =
+            ParcelUuid.fromString("00001101-0000-1000-8000-00805f9b34fb");
+    private static final ParcelUuid AACP_UUID =
+            ParcelUuid.fromString("74ec2172-0bad-4d01-8f77-997b2be0722a");
+    private static final ParcelUuid EMPTY_UUID =
+            ParcelUuid.fromString("00000000-0000-0000-0000-000000000000");
     private static final String BT_HELPER_PACKAGE = "com.android.bluetooth.bthelper";
 
     private AdapterService mService;
@@ -79,14 +95,33 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
         if (!PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
-        if (type == BluetoothSocket.TYPE_L2CAP && port == AACP_TAP) {
+        if (port == AACP_TAP) {
+            if (type != BluetoothSocket.TYPE_L2CAP
+                    || (!EMPTY_UUID.equals(uuid) && !AACP_UUID.equals(uuid))) {
+                return null;
+            }
             return connectTap(device, uuid, flag);
         }
         if (invalidPort(type, port, false)) {
             return null;
         }
 
-        int flags = clientSocketFlags(type, port, flag, BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD);
+        int flags;
+        if (HEAD_TRACKER_UUID.equals(uuid)) {
+            if (type != BluetoothSocket.TYPE_RFCOMM
+                    || port != RFCOMM_SDP_PORT
+                    || (flag & (SECURE | NO_SDP)) != SECURE
+                    || !callerIsBtHelper()
+                    || mService.getBondState(device) != BluetoothDevice.BOND_BONDED) {
+                return null;
+            }
+            uuid = CONTROL_UUID;
+            flags = (flag & ~PRIVATE_FLAGS) | RFCOMM_HEAD_TRACKER;
+        } else {
+            flags =
+                    clientSocketFlags(
+                            type, uuid, port, flag, BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD);
+        }
 
         String brEdrAddress = mService.getBrEdrAddress(device);
         String leDeviceAddr = device.getAddress();
@@ -141,7 +176,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (invalidPort(type, port, false)
+        if (HEAD_TRACKER_UUID.equals(uuid)
+                || invalidPort(type, port, false)
                 || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
@@ -175,7 +211,7 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 type,
                                 Util.uuidToByteArray(uuid),
                                 port,
-                                clientSocketFlags(type, port, flag, dataPath),
+                                clientSocketFlags(type, uuid, port, flag, dataPath),
                                 Binder.getCallingUid(),
                                 dataPath,
                                 socketName,
@@ -194,7 +230,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (invalidPort(type, port, true)
+        if (HEAD_TRACKER_UUID.equals(uuid)
+                || invalidPort(type, port, true)
                 || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
@@ -241,7 +278,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (invalidPort(type, port, true)
+        if (HEAD_TRACKER_UUID.equals(uuid)
+                || invalidPort(type, port, true)
                 || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
@@ -293,6 +331,9 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
     }
 
     private static boolean invalidPort(int type, int port, boolean listen) {
+        if (port == AACP_TAP) {
+            return true;
+        }
         if (type != BluetoothSocket.TYPE_L2CAP && type != BluetoothSocket.TYPE_LE) {
             return false;
         }
@@ -330,10 +371,18 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 0));
     }
 
-    private int clientSocketFlags(int type, int port, int flags, int dataPath) {
+    private int clientSocketFlags(
+            int type, ParcelUuid uuid, int port, int flags, int dataPath) {
         flags &= ~PRIVATE_FLAGS;
         if (dataPath != BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD) {
             return flags;
+        }
+        if (type == BluetoothSocket.TYPE_RFCOMM
+                && port == RFCOMM_SDP_PORT
+                && (flags & NO_SDP) == 0
+                && (CONTROL_UUID.equals(uuid) || LEGACY_UUID.equals(uuid) || SERIAL_UUID.equals(uuid))
+                && callerIsBtHelper()) {
+            return flags | RFCOMM_PREEMPTIBLE;
         }
         if (type == BluetoothSocket.TYPE_L2CAP && port == AACP_PSM && callerIsBtHelper()) {
             return flags | L2CAP_PREEMPTIBLE;

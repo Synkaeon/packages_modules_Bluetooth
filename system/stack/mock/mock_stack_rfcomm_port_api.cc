@@ -130,6 +130,11 @@ int PORT_GetChannelInfo(uint8_t /* handle */, uint16_t* /* local_mtu */, uint16_
   return 0;
 }
 void RFCOMM_Init(void) { inc_func_call_count(__func__); }
+bool PORT_HasOutgoingConnection(uint8_t /* scn */, const RawAddress& /* bd_addr */) {
+  inc_func_call_count(__func__);
+  return false;
+}
+
 std::function<bool(RawAddress)> PORT_IsCollisionDetected_Fn;
 bool PORT_IsCollisionDetected(RawAddress bd_addr) {
   inc_func_call_count(__func__);

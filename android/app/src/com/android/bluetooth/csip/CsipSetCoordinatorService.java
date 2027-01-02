@@ -82,7 +82,7 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
     private final Map<BluetoothDevice, CsipSetCoordinatorStateMachine> mStateMachines =
             new HashMap<>();
 
-    private final Map<Integer, ParcelUuid> mGroupIdToUuidMap = new HashMap<>();
+    private final Map<Integer, ParcelUuid> mGroupIdToUuidMap = new ConcurrentHashMap<>();
     private final Map<BluetoothDevice, Map<Integer, Integer>> mDeviceGroupIdRankMap =
             new ConcurrentHashMap<>();
     // Tracks the number of devices in the CSIP group (greater than or equal to available devices)
@@ -97,7 +97,11 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
     final Map<Integer, Set<BluetoothDevice>> mGroupIdToConnectedDevices = new HashMap<>();
 
     @VisibleForTesting
-    final Map<BluetoothDevice, Integer> mFoundSetMemberToGroupId = new HashMap<>();
+    final Map<BluetoothDevice, Integer> mFoundSetMemberToGroupId = new ConcurrentHashMap<>();
+
+    // Keep the discovery hint while bonding consumes the pending member notification.
+    private final Map<BluetoothDevice, Integer> mPairingSetMemberToGroupId =
+            new ConcurrentHashMap<>();
 
     public CsipSetCoordinatorService(AdapterService adapterService) {
         this(adapterService, null, null);
@@ -168,6 +172,7 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
         mDeviceGroupIdRankMap.clear();
         mCallbacks.clear();
         mFoundSetMemberToGroupId.clear();
+        mPairingSetMemberToGroupId.clear();
         mGroupIdToGroupSize.clear();
         mGroupIdToConnectedDevices.clear();
         mGroupIdToUuidMap.clear();
@@ -482,6 +487,26 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
     }
 
     /**
+     * Returns the known members of a device's group during pairing. Before CSIS is read on the new
+     * device, use the group that discovered it as a set member.
+     */
+    public @NonNull List<BluetoothDevice> getGroupDevicesForPairing(
+            BluetoothDevice device, ParcelUuid uuid) {
+        Integer discoveredGroupId = mFoundSetMemberToGroupId.get(device);
+        if (discoveredGroupId == null) {
+            discoveredGroupId = mPairingSetMemberToGroupId.get(device);
+        }
+        int groupId = getGroupId(device, uuid);
+        if (groupId != BluetoothCsipSetCoordinator.GROUP_ID_INVALID) {
+            return getGroupDevicesOrdered(groupId);
+        }
+        if (discoveredGroupId == null || !uuid.equals(mGroupIdToUuidMap.get(discoveredGroupId))) {
+            return List.of();
+        }
+        return getGroupDevicesOrdered(discoveredGroupId);
+    }
+
+    /**
      * Get group desired size
      *
      * @param groupId group ID
@@ -500,12 +525,10 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
             mGroupIdToUuidMap.put(groupId, parcel_uuid);
         }
 
-        if (!mDeviceGroupIdRankMap.containsKey(device)) {
-            mDeviceGroupIdRankMap.put(device, new HashMap<>());
-        }
-
-        Map<Integer, Integer> all_device_groups = mDeviceGroupIdRankMap.get(device);
-        all_device_groups.put(groupId, rank);
+        mDeviceGroupIdRankMap
+                .computeIfAbsent(device, unused -> new ConcurrentHashMap<>())
+                .put(groupId, rank);
+        mPairingSetMemberToGroupId.remove(device);
 
         Log.v(TAG, "handleDeviceAvailable: " + mDeviceGroupIdRankMap);
     }
@@ -688,9 +711,7 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
         } else if (stackEvent.type
                 == CsipSetCoordinatorStackEvent.EVENT_TYPE_SET_MEMBER_AVAILABLE) {
             requireNonNull(device);
-            if (!mFoundSetMemberToGroupId.containsKey(device)) {
-                mFoundSetMemberToGroupId.put(device, groupId);
-            }
+            mFoundSetMemberToGroupId.putIfAbsent(device, groupId);
             if (mGroupIdToConnectedDevices.containsKey(groupId)) {
                 notifySetMemberAvailable(device, groupId);
             }
@@ -769,7 +790,18 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
                         + " transport: "
                         + transport);
 
-        mFoundSetMemberToGroupId.remove(device);
+        if (bondState == BluetoothDevice.BOND_NONE) {
+            mFoundSetMemberToGroupId.remove(device);
+            mPairingSetMemberToGroupId.remove(device);
+        } else {
+            // Transfer only the notification we consumed. A concurrent discovery must survive.
+            mFoundSetMemberToGroupId.computeIfPresent(
+                    device,
+                    (member, groupId) -> {
+                        mPairingSetMemberToGroupId.put(member, groupId);
+                        return null;
+                    });
+        }
 
         // Remove state machine if the bonding for a device is removed
         if (bondState != BluetoothDevice.BOND_NONE
@@ -781,6 +813,11 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
         Map<Integer, Integer> groupsRelatedToDevice =
                 mDeviceGroupIdRankMap.getOrDefault(device, new HashMap<>());
         mDeviceGroupIdRankMap.remove(device);
+        for (int groupId : groupsRelatedToDevice.keySet()) {
+            if (getGroupDevicesOrdered(groupId).isEmpty()) {
+                clearGroupHints(groupId);
+            }
+        }
         for (Map.Entry<Integer, Set<BluetoothDevice>> entry :
                 mGroupIdToConnectedDevices.entrySet()) {
             entry.getValue().remove(device);
@@ -798,14 +835,11 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
             }
             removeStateMachine(device);
         }
+    }
 
-        /* Make sure when removing bonding, there is no outstanding device in the mFoundSetMemberToGroupId map */
-        groupsRelatedToDevice.forEach(
-                (groupId, rank) -> {
-                    if (getGroupDevicesOrdered(groupId).size() == 0) {
-                        mFoundSetMemberToGroupId.values().remove(groupId);
-                    }
-                });
+    private void clearGroupHints(int groupId) {
+        mFoundSetMemberToGroupId.values().removeIf(id -> id == groupId);
+        mPairingSetMemberToGroupId.values().removeIf(id -> id == groupId);
     }
 
     private void removeStateMachine(BluetoothDevice device) {
@@ -850,8 +884,8 @@ public class CsipSetCoordinatorService extends ConnectableProfile {
                                                 + groupId);
                             }
                         });
-                mFoundSetMemberToGroupId.values().remove(groupId);
             }
+            clearGroupHints(groupId);
         } else {
             mFoundSetMemberToGroupId.forEach(
                     (dev, gId) -> {

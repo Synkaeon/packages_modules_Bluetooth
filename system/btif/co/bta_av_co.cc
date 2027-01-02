@@ -106,6 +106,10 @@ void BtaAvCo::Init(const std::vector<btav_a2dp_codec_config_t>& codec_priorities
     if (offload_v2_supported) {
       auto provider_info_opt = bluetooth::audio::a2dp::get_provider_info();
       if (provider_info_opt.has_value()) {
+        // A provider extension must not bypass the software SSC priority.
+        std::erase_if(provider_info_opt->source_codecs, [](const auto& codec) {
+          return codec.codec_id == bluetooth::a2dp::CodecId::SSC;
+        });
         HardwareCodecManager::GetInstance()->Initialize(provider_info_opt.value());
       }
     }
@@ -1232,6 +1236,9 @@ BtaAvCo::GetProviderCodecConfiguration(BtaAvCoPeer* p_peer) {
   if (!result.has_value()) {
     return result;
   }
+  if (result->codec_id == bluetooth::a2dp::CodecId::SSC) {
+    return std::nullopt;
+  }
   auto index_opt = HardwareCodecManager::GetInstance()->SourceCodecIndex(result->codec_id);
   log::assert_that(index_opt.has_value(), "SourceCodecIndex not found for provider configuration");
   result->codec_parameters.codec_type = index_opt.value();
@@ -1634,7 +1641,8 @@ static bool bta_av_co_should_select_hardware_codec(
       software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_APTX ||
       software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV5 ||
       software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_LHDCV3 ||
-      software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD) {
+      software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD ||
+      software_codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_SSC) {
     log::debug("select software codec: {}", A2DP_CodecIndexStr(software_codec_index));
     return false;
   }

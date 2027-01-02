@@ -80,6 +80,10 @@ public final class BluetoothCodecType implements Parcelable {
     @Hide
     public static final long CODEC_ID_AAC_ELD = 0x8001_004c_ffL;
 
+    /** SSC codec identifier. See {@link BluetoothCodecType#getCodecId}. */
+    @Hide
+    public static final long CODEC_ID_SSC = 0x0103_0075_ffL;
+
     @Hide
     @Retention(RetentionPolicy.SOURCE)
     @LongDef({
@@ -93,6 +97,7 @@ public final class BluetoothCodecType implements Parcelable {
         CODEC_ID_LHDCV5,
         CODEC_ID_LHDCV3,
         CODEC_ID_AAC_ELD,
+        CODEC_ID_SSC,
     })
     public @interface CodecId {}
 
@@ -267,6 +272,10 @@ public final class BluetoothCodecType implements Parcelable {
         if (codecId == CODEC_ID_AAC_ELD) {
             return new BluetoothCodecType(
                     BluetoothCodecConfig.SOURCE_CODEC_TYPE_INVALID, CODEC_ID_AAC_ELD, "AAC-ELD");
+        }
+        if (codecId == CODEC_ID_SSC) {
+            return new BluetoothCodecType(
+                    BluetoothCodecConfig.SOURCE_CODEC_TYPE_INVALID, CODEC_ID_SSC, "SSC");
         }
         return null;
     }

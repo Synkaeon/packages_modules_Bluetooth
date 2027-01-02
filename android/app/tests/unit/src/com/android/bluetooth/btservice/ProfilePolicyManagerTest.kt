@@ -24,6 +24,7 @@ import android.bluetooth.BluetoothProfile.CONNECTION_POLICY_UNKNOWN
 import android.bluetooth.BluetoothUuid
 import android.bluetooth.State
 import android.content.res.Resources
+import android.os.ParcelUuid
 import android.os.SystemProperties
 import android.platform.test.flag.junit.SetFlagsRule
 import com.android.bluetooth.R
@@ -100,6 +101,10 @@ class ProfilePolicyManagerTest : BaseRealStorageManagerTest() {
 
     private var originalDualModeAudioState = false
 
+    private val classicControl = ParcelUuid.fromString("2e73a4ad-332d-41fc-90e2-16bef06523f2")
+    private val classicUuids =
+        arrayOf(BluetoothUuid.A2DP_SINK, BluetoothUuid.LE_AUDIO, classicControl)
+
     @Before
     fun setUp() {
         originalDualModeAudioState = Util.isDualModeAudioEnabled()
@@ -164,6 +169,225 @@ class ProfilePolicyManagerTest : BaseRealStorageManagerTest() {
     // *********************************************************************************************
 
     // initProfileConnectionPolicies
+
+    @Test
+    fun initProfileConnectionPolicies_dualModeWithClassicControl_defaultsToClassicAudio() {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device1)
+        doReturn(true).whenever(adapterService).isLeAudioAllowed(device1)
+        profilePolicyManager.initProfileConnectionPolicies(
+            device1,
+            classicUuids + BluetoothUuid.HFP + BluetoothUuid.COORDINATED_SET,
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device1,
+                BluetoothProfile.HEADSET,
+                CONNECTION_POLICY_ALLOWED,
+            )
+        verify(adapterService)
+            .setProfileConnectionPolicy(device1, BluetoothProfile.A2DP, CONNECTION_POLICY_ALLOWED)
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device1,
+                BluetoothProfile.CSIP_SET_COORDINATOR,
+                CONNECTION_POLICY_ALLOWED,
+            )
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device1,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_FORBIDDEN,
+            )
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_classicControlInCachedUuids_defaultsToClassicAudio() {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device1)
+        doReturn(true).whenever(adapterService).isLeAudioAllowed(device1)
+        doReturn(classicUuids).whenever(adapterService).getRemoteUuids(device1)
+        profilePolicyManager.initProfileConnectionPolicies(
+            device1,
+            arrayOf(BluetoothUuid.A2DP_SINK, BluetoothUuid.LE_AUDIO),
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(device1, BluetoothProfile.A2DP, CONNECTION_POLICY_ALLOWED)
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device1,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_FORBIDDEN,
+            )
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_dualModeWithClassicControl_preservesStoredPolicies() {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device1)
+        doReturn(true).whenever(adapterService).isLeAudioAllowed(device1)
+        doReturn(CONNECTION_POLICY_FORBIDDEN).whenever(headsetService).getConnectionPolicy(device1)
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(leAudioService).getConnectionPolicy(device1)
+        profilePolicyManager.initProfileConnectionPolicies(
+            device1,
+            classicUuids + BluetoothUuid.HFP,
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(device1, BluetoothProfile.A2DP, CONNECTION_POLICY_FORBIDDEN)
+        verify(adapterService, never())
+            .setProfileConnectionPolicy(eq(device1), eq(BluetoothProfile.LE_AUDIO), any())
+        verify(adapterService, never())
+            .setProfileConnectionPolicy(eq(device1), eq(BluetoothProfile.HEADSET), any())
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_newClassicMember_followsBondedLeMember() {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(any())
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(leAudioService).getConnectionPolicy(device1)
+        doReturn(listOf(device1))
+            .whenever(csipSetCoordinatorService)
+            .getGroupDevicesForPairing(device2, BluetoothUuid.CAP)
+
+        profilePolicyManager.initProfileConnectionPolicies(
+            device2,
+            classicUuids + BluetoothUuid.COORDINATED_SET,
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device2,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_ALLOWED,
+            )
+        verify(adapterService)
+            .setProfileConnectionPolicy(device2, BluetoothProfile.A2DP, CONNECTION_POLICY_FORBIDDEN)
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_beforeClassicDiscovery_followsBondedLeMember() {
+        initBeforeClassicDiscovery(BluetoothDevice.BOND_BONDED)
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device2,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_ALLOWED,
+            )
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_afterClassicDiscovery_keepsGroupLePolicy() {
+        initBeforeClassicDiscovery(BluetoothDevice.BOND_BONDED)
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(leAudioService).getConnectionPolicy(device2)
+        clearInvocations(adapterService)
+
+        profilePolicyManager.initProfileConnectionPolicies(
+            device2,
+            classicUuids + BluetoothUuid.HFP,
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device2,
+                BluetoothProfile.HEADSET,
+                CONNECTION_POLICY_FORBIDDEN,
+            )
+        verify(adapterService)
+            .setProfileConnectionPolicy(device2, BluetoothProfile.A2DP, CONNECTION_POLICY_FORBIDDEN)
+        verify(adapterService, never())
+            .setProfileConnectionPolicy(eq(device2), eq(BluetoothProfile.LE_AUDIO), any())
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_beforeClassicDiscovery_ignoresUnbondedLeMember() {
+        initBeforeClassicDiscovery(BluetoothDevice.BOND_NONE)
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device2,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_FORBIDDEN,
+            )
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_leOnlyWithClassicControl_allowsLeAudio() {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device1)
+        doReturn(BluetoothDevice.DEVICE_TYPE_LE).whenever(adapterService).getRemoteType(device1)
+        profilePolicyManager.initProfileConnectionPolicies(
+            device1,
+            arrayOf(BluetoothUuid.LE_AUDIO, classicControl),
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device1,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_ALLOWED,
+            )
+        verify(adapterService, never())
+            .setProfileConnectionPolicy(eq(device1), eq(BluetoothProfile.A2DP), any())
+    }
+
+    @Test
+    fun initProfileConnectionPolicies_leOnlyCompanionInClassicGroup_keepsClassicAudio() {
+        profilePolicyManager = setSystemProperties(isBypassLeAudioAllowlistEnabled = true)
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device2)
+        doReturn(BluetoothDevice.DEVICE_TYPE_LE).whenever(adapterService).getRemoteType(device2)
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(a2dpService).getConnectionPolicy(device1)
+        doReturn(CONNECTION_POLICY_FORBIDDEN).whenever(leAudioService).getConnectionPolicy(device1)
+        doReturn(listOf(device1))
+            .whenever(csipSetCoordinatorService)
+            .getGroupDevicesForPairing(device2, BluetoothUuid.CAP)
+        doReturn(classicUuids).whenever(adapterService).getRemoteUuids(device1)
+        profilePolicyManager.initProfileConnectionPolicies(
+            device2,
+            arrayOf(BluetoothUuid.LE_AUDIO, BluetoothUuid.COORDINATED_SET),
+        )
+
+        verify(adapterService)
+            .setProfileConnectionPolicy(
+                device2,
+                BluetoothProfile.LE_AUDIO,
+                CONNECTION_POLICY_FORBIDDEN,
+            )
+    }
+
+    @Test
+    fun handleProfileConnectionStateChange_CsipConnect_classicControl_preservesClassicDefault() {
+        setupCsipGroup(listOf(device1, device2))
+        doReturn(BluetoothDevice.DEVICE_TYPE_LE).whenever(adapterService).getRemoteType(any())
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(any())
+        doReturn(true)
+            .whenever(adapterService)
+            .isProfileSupported(any(), eq(BluetoothProfile.LE_AUDIO))
+        doReturn(classicUuids).whenever(adapterService).getRemoteUuids(device1)
+
+        fun connect() {
+            profilePolicyManager.handleProfileConnectionStateChange(
+                BluetoothProfile.CSIP_SET_COORDINATOR,
+                device1,
+                BluetoothProfile.STATE_DISCONNECTED,
+                BluetoothProfile.STATE_CONNECTED,
+            )
+        }
+
+        connect()
+        verify(leAudioService, never()).setConnectionPolicy(any(), any())
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(leAudioService).getConnectionPolicy(device2)
+        doReturn(CONNECTION_POLICY_FORBIDDEN).whenever(leAudioService).getConnectionPolicy(device1)
+        connect()
+        verify(leAudioService, never()).setConnectionPolicy(eq(device1), any())
+
+        doReturn(CONNECTION_POLICY_UNKNOWN).whenever(leAudioService).getConnectionPolicy(device1)
+        connect()
+        verify(leAudioService).setConnectionPolicy(device1, CONNECTION_POLICY_ALLOWED)
+    }
 
     @Test
     fun initProfileConnectionPolicies_Unbonded() {
@@ -910,6 +1134,24 @@ class ProfilePolicyManagerTest : BaseRealStorageManagerTest() {
         )
 
         return ProfilePolicyManager(adapterService)
+    }
+
+    private fun initBeforeClassicDiscovery(peerBondState: Int) {
+        profilePolicyManager = setSystemProperties()
+        doReturn(BluetoothDevice.BOND_BONDED).whenever(adapterService).getBondState(device2)
+        doReturn(BluetoothDevice.DEVICE_TYPE_DUAL).whenever(adapterService).getRemoteType(device2)
+        doReturn(false).whenever(adapterService).isLeAudioAllowed(device2)
+        doReturn(listOf(device1))
+            .whenever(csipSetCoordinatorService)
+            .getGroupDevicesForPairing(device2, BluetoothUuid.CAP)
+        doReturn(peerBondState).whenever(adapterService).getBondState(device1)
+        doReturn(classicUuids).whenever(adapterService).getRemoteUuids(device1)
+        doReturn(CONNECTION_POLICY_ALLOWED).whenever(leAudioService).getConnectionPolicy(device1)
+
+        profilePolicyManager.initProfileConnectionPolicies(
+            device2,
+            arrayOf(BluetoothUuid.LE_AUDIO, BluetoothUuid.COORDINATED_SET),
+        )
     }
 
     private fun setupCsipGroup(members: List<BluetoothDevice>, groupId: Int = 1) {

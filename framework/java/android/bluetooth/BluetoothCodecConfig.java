@@ -809,7 +809,8 @@ public final class BluetoothCodecConfig implements Parcelable {
                     || codecId == BluetoothCodecType.CODEC_ID_SONY_LDAC
                     || codecId == BluetoothCodecType.CODEC_ID_OPUS
                     || codecId == BluetoothCodecType.CODEC_ID_LHDCV5
-                    || codecId == BluetoothCodecType.CODEC_ID_LHDCV3) {
+                    || codecId == BluetoothCodecType.CODEC_ID_LHDCV3
+                    || codecId == BluetoothCodecType.CODEC_ID_SSC) {
                 return mCodecSpecific1 == other.mCodecSpecific1;
             }
             if (codecType.getNativeCodecType() == SOURCE_CODEC_TYPE_INVALID) {

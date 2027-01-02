@@ -99,18 +99,57 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
         val isLeAudioAllowlisted = adapterService.isLeAudioAllowed(device)
         val shouldEnableHapByDefault = shouldEnableHapByDefault(device, uuids)
         val isLeAudioOnly = isLeAudioOnlyDevice(device, uuids)
+        val pairingGroup =
+            if (
+                csipSetCoordinator != null &&
+                    BluetoothUuid.COORDINATED_SET in uuids &&
+                    leAudio != null &&
+                    leAudio.getConnectionPolicy(device) != CONNECTION_POLICY_FORBIDDEN
+            ) {
+                csipSetCoordinator.getGroupDevicesForPairing(device, BluetoothUuid.CAP)
+            } else {
+                emptyList()
+            }
+
+        fun hasClassicAudioControl() =
+            prefersClassicAudio(uuids) || prefersClassicAudio(adapterService.getRemoteUuids(device))
+
+        val classicCandidate =
+            leAudio != null &&
+                BluetoothUuid.LE_AUDIO in uuids &&
+                leAudio.getConnectionPolicy(device) == CONNECTION_POLICY_UNKNOWN &&
+                a2dp != null &&
+                ((a2dp.getConnectionPolicy(device) != CONNECTION_POLICY_FORBIDDEN &&
+                    hasClassicAudioControl()) ||
+                    shouldKeepClassicAudioForGroup(pairingGroup))
+        // Before classic service discovery, only the bonded peer may identify the dual-mode set.
+        val followGroupLe =
+            leAudio != null &&
+                BluetoothUuid.LE_AUDIO in uuids &&
+                pairingGroup.any {
+                    it != device &&
+                        adapterService.getBondState(it) == BluetoothDevice.BOND_BONDED &&
+                        leAudio.getConnectionPolicy(it) == CONNECTION_POLICY_ALLOWED &&
+                        (classicCandidate || prefersClassicAudio(adapterService.getRemoteUuids(it)))
+                }
+        val preferClassicAudio = classicCandidate && !followGroupLe
         // LE Audio is allowed if enabled globally or dual mode is enabled, AND any of:
         // 1. Allowlist bypass is explicitly enabled
         // 2. Device is on the LE Audio allowlist
         // 3. Device supports HAP (Hearing Access Profile is enabled by default)
-        // 4. Device belongs to an LE Audio only group* / is a standalone LE-only device
+        // 4. This dual-mode device or a bonded member of its set already uses LE Audio
+        // 5. Device belongs to an LE Audio only group* / is a standalone LE-only device
         //    *Note: For CSIP sets, all set members must be discovered and bonded.
         val isLeAudioProfileAllowed =
             leAudio != null &&
                 BluetoothUuid.LE_AUDIO in uuids &&
                 leAudio.getConnectionPolicy(device) != CONNECTION_POLICY_FORBIDDEN &&
+                !preferClassicAudio &&
                 (isLeAudioEnabledByDefault || Util.isDualModeAudioEnabled()) &&
                 (isBypassLeAudioAllowlistEnabled ||
+                    followGroupLe ||
+                    (leAudio.getConnectionPolicy(device) == CONNECTION_POLICY_ALLOWED &&
+                        hasClassicAudioControl()) ||
                     isLeAudioAllowlisted ||
                     shouldEnableHapByDefault ||
                     isLeAudioOnly)
@@ -121,6 +160,7 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
                 " isBypassLeAudioAllowlistEnabled=$isBypassLeAudioAllowlistEnabled" +
                 " isLeAudioAllowlisted=$isLeAudioAllowlisted" +
                 " isLeAudioProfileAllowed=$isLeAudioProfileAllowed" +
+                " preferClassicAudio=$preferClassicAudio" +
                 " isLeAudioOnly=$isLeAudioOnly" +
                 " shouldEnableHapByDefault=$shouldEnableHapByDefault",
         )
@@ -477,10 +517,10 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
                 val groupId = it.getGroupId(device, BluetoothUuid.CAP)
                 it.getGroupDevicesOrdered(groupId)
             } ?: emptyList()
-        val isAnyOtherGroupMemberAllowed = groupDevices.any {
-            leAudio.getConnectionPolicy(it) == CONNECTION_POLICY_ALLOWED
-        }
+        val isAnyOtherGroupMemberAllowed =
+            groupDevices.any { leAudio.getConnectionPolicy(it) == CONNECTION_POLICY_ALLOWED }
 
+        if (!isAnyOtherGroupMemberAllowed && shouldKeepClassicAudioForGroup(groupDevices)) return
         val isLeAudioOnlyGroup = isLeAudioOnlyGroup(device)
         Log.d(
             TAG,
@@ -502,7 +542,13 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
          * ALLOWED.
          */
         for (dev in groupDevices) {
-            if (leAudio.getConnectionPolicy(dev) == CONNECTION_POLICY_ALLOWED) continue
+            val policy = leAudio.getConnectionPolicy(dev)
+            if (policy == CONNECTION_POLICY_ALLOWED) continue
+            if (
+                policy == CONNECTION_POLICY_FORBIDDEN &&
+                    prefersClassicAudio(adapterService.getRemoteUuids(dev))
+            )
+                continue
             if (adapterService.getBondState(dev) != BluetoothDevice.BOND_BONDED) {
                 Log.w(TAG, "${log}member $dev not bonded, do not set LE Audio policy to ALLOWED.")
                 continue
@@ -577,6 +623,7 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
         }
 
         for (dev in groupDevices) {
+            if (prefersClassicAudio(adapterService.getRemoteUuids(dev))) return false
             val remoteType = adapterService.getRemoteType(dev)
 
             if (remoteType != BluetoothDevice.DEVICE_TYPE_LE) {
@@ -627,7 +674,27 @@ class ProfilePolicyManager(private val adapterService: AdapterService) {
             it in this
         }
 
+    private fun prefersClassicAudio(uuids: Array<ParcelUuid>?): Boolean =
+        uuids?.containsAll(
+            CLASSIC_AUDIO_CONTROL_UUID,
+            BluetoothUuid.A2DP_SINK,
+            BluetoothUuid.LE_AUDIO,
+        ) == true
+
+    private fun shouldKeepClassicAudioForGroup(devices: List<BluetoothDevice>): Boolean {
+        val a2dp = adapterService.profileManager.a2dp ?: return false
+        val leAudio = adapterService.profileManager.leAudio ?: return false
+        return devices.any {
+            prefersClassicAudio(adapterService.getRemoteUuids(it)) &&
+                a2dp.getConnectionPolicy(it) != CONNECTION_POLICY_FORBIDDEN &&
+                leAudio.getConnectionPolicy(it) != CONNECTION_POLICY_ALLOWED
+        }
+    }
+
     companion object {
+        private val CLASSIC_AUDIO_CONTROL_UUID =
+            ParcelUuid.fromString("2e73a4ad-332d-41fc-90e2-16bef06523f2")
+
         @VisibleForTesting
         const val LE_AUDIO_CONNECTION_BY_DEFAULT_PROPERTY =
             "ro.bluetooth.leaudio.le_audio_connection_by_default"

@@ -30,10 +30,12 @@ import static org.mockito.Mockito.verify;
 
 import android.bluetooth.BluetoothCodecConfig;
 import android.bluetooth.BluetoothCodecStatus;
+import android.bluetooth.BluetoothCodecType;
 import android.bluetooth.BluetoothDevice;
 import android.content.Context;
 import android.content.res.Resources;
 import android.media.AudioManager;
+import android.os.SystemProperties;
 import android.platform.test.annotations.RequiresFlagsDisabled;
 import android.platform.test.flag.junit.CheckFlagsRule;
 
@@ -247,6 +249,30 @@ public class A2dpCodecConfigTest {
                 .when(mA2dpNativeInterface)
                 .setCodecConfigPreference(
                         any(BluetoothDevice.class), any(BluetoothCodecConfig[].class));
+    }
+
+    @Test
+    public void extendedCodecPriorities_keepNativeIndicesAndIds() {
+        BluetoothCodecConfig[] configs = mA2dpCodecConfig.codecConfigPriorities();
+        assertThat(configs).hasLength(10);
+        int[] nativeIndices = {7, 8, 9, 11};
+        long[] ids = {0x4c35_053a_ffL, 0x4c33_053a_ffL, 0x8001_004c_ffL, 0x0103_0075_ffL};
+        for (int i = 0; i < ids.length; i++) {
+            BluetoothCodecType codec = configs[6 + i].getExtendedCodecType();
+            assertThat(codec).isNotNull();
+            assertThat(codec.getNativeCodecType()).isEqualTo(nativeIndices[i]);
+            assertThat(codec.getCodecId()).isEqualTo(ids[i]);
+            assertThat(BluetoothCodecType.createFromId(codec.getCodecId())).isEqualTo(codec);
+        }
+        int priority =
+                SystemProperties.getInt(
+                        "bluetooth.a2dp.source.ssc_priority.config",
+                        BluetoothCodecConfig.CODEC_PRIORITY_DISABLED);
+        if (priority < BluetoothCodecConfig.CODEC_PRIORITY_DISABLED
+                || priority >= BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST) {
+            priority = BluetoothCodecConfig.CODEC_PRIORITY_DISABLED;
+        }
+        assertThat(configs[9].getCodecPriority()).isEqualTo(priority);
     }
 
     @Test

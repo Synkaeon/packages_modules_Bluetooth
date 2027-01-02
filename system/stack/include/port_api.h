@@ -348,6 +348,9 @@ typedef void(tPORT_MGMT_CALLBACK)(const tPORT_RESULT code, uint8_t port_handle);
  ******************************************************************************/
 [[nodiscard]] bool PORT_IsCollisionDetected(RawAddress bd_addr);
 
+// Called on the Bluetooth main thread. Includes ports that are still closing.
+[[nodiscard]] bool PORT_HasOutgoingConnection(uint8_t scn, const RawAddress& bd_addr);
+
 /*******************************************************************************
  *
  * Function         PORT_SetAppUid

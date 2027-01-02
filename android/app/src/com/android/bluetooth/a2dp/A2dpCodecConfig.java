@@ -87,10 +87,23 @@ class A2dpCodecConfig {
         return mCodecConfigOffloading;
     }
 
-    void setCodecConfigPreference(
+    /**
+     * Sets the codec configuration preference.
+     *
+     * @return true if the request was sent to the native interface
+     */
+    boolean setCodecConfigPreference(
             BluetoothDevice device,
             BluetoothCodecStatus codecStatus,
             BluetoothCodecConfig newCodecConfig) {
+        return setCodecConfigPreference(device, codecStatus, newCodecConfig, false);
+    }
+
+    boolean setCodecConfigPreference(
+            BluetoothDevice device,
+            BluetoothCodecStatus codecStatus,
+            BluetoothCodecConfig newCodecConfig,
+            boolean overridePendingRequest) {
         requireNonNull(codecStatus);
 
         // Check whether the codecConfig is selectable for this Bluetooth device.
@@ -99,31 +112,33 @@ class A2dpCodecConfig {
             // Do not set codec preference to native if the selectableCodecs not contain mandatory
             // codec. The reason could be remote codec negotiation is not completed yet.
             Log.w(TAG, "setCodecConfigPreference: must have mandatory codec before changing.");
-            return;
+            return false;
         }
         if (!codecStatus.isCodecConfigSelectable(newCodecConfig)) {
             Log.w(
                     TAG,
                     "setCodecConfigPreference: invalid codec " + Objects.toString(newCodecConfig));
-            return;
+            return false;
         }
 
         // Check whether the codecConfig would change current codec config.
         int prioritizedCodecType = getPrioritizedCodecType(newCodecConfig, selectableCodecs);
         BluetoothCodecConfig currentCodecConfig = codecStatus.getCodecConfig();
-        if (prioritizedCodecType == currentCodecConfig.getCodecType()
+        if (!overridePendingRequest
+                && prioritizedCodecType == currentCodecConfig.getCodecType()
                 && (prioritizedCodecType != newCodecConfig.getCodecType()
                         || (currentCodecConfig.similarCodecFeedingParameters(newCodecConfig)
                                 && currentCodecConfig.sameCodecSpecificParameters(
                                         newCodecConfig)))) {
             // Same codec with same parameters, no need to send this request to native.
             Log.w(TAG, "setCodecConfigPreference: codec not changed.");
-            return;
+            return false;
         }
 
         BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[1];
         codecConfigArray[0] = newCodecConfig;
         mA2dpNativeInterface.setCodecConfigPreference(device, codecConfigArray);
+        return true;
     }
 
     void enableOptionalCodecs(BluetoothDevice device, BluetoothCodecStatus currentCodecStatus) {
@@ -359,8 +374,18 @@ class A2dpCodecConfig {
             mA2dpSourceCodecPriorityAacEld = value;
         }
 
+        // Software SSC requires matching audio framework support.
+        int sscPriority =
+                SystemProperties.getInt(
+                        "bluetooth.a2dp.source.ssc_priority.config",
+                        BluetoothCodecConfig.CODEC_PRIORITY_DISABLED);
+        if (sscPriority < BluetoothCodecConfig.CODEC_PRIORITY_DISABLED
+                || sscPriority >= BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST) {
+            sscPriority = BluetoothCodecConfig.CODEC_PRIORITY_DISABLED;
+        }
+
         BluetoothCodecConfig codecConfig;
-        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[9];
+        BluetoothCodecConfig[] codecConfigArray = new BluetoothCodecConfig[10];
         codecConfig =
                 new BluetoothCodecConfig.Builder()
                         .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
@@ -421,6 +446,13 @@ class A2dpCodecConfig {
                         .setCodecPriority(mA2dpSourceCodecPriorityAacEld)
                         .build();
         codecConfigArray[8] = codecConfig;
+        codecConfig =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(
+                                new BluetoothCodecType(11, BluetoothCodecType.CODEC_ID_SSC, "SSC"))
+                        .setCodecPriority(sscPriority)
+                        .build();
+        codecConfigArray[9] = codecConfig;
 
         return codecConfigArray;
     }

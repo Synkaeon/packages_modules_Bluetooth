@@ -59,6 +59,7 @@
 #include "stack/include/a2dp_vendor_lhdcv3.h"
 #include "stack/include/a2dp_vendor_lhdcv5.h"
 #include "stack/include/a2dp_vendor_opus.h"
+#include "stack/include/a2dp_vendor_ssc.h"
 #endif
 
 #include <bluetooth/sysprop.h>
@@ -125,6 +126,8 @@ std::string CodecIdToString(CodecId codec_id) {
       return "AAC-ELD";
     case CodecId::APTX_ADAPTIVE:
       return "APTX_ADAPTIVE";
+    case CodecId::SSC:
+      return "SSC";
     default:
       if (static_cast<uint8_t>(codec_id) == A2DP_MEDIA_CT_NON_A2DP) {
         return std::format("Codec ID: 0x{:04x}, Vendor ID: 0x{:04x}",
@@ -244,6 +247,9 @@ A2dpCodecConfig* A2dpCodecConfig::createCodec(
       break;
     case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
       codec_config = new A2dpCodecConfigAptxAdaptive(codec_priority);
+      break;
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_SSC:
+      codec_config = new A2dpCodecConfigSscSource(codec_priority);
       break;
 #endif
     case BTAV_A2DP_CODEC_INDEX_MAX:
@@ -686,6 +692,8 @@ bool A2dpCodecs::init(btav_a2dp_codec_sample_rate_t supported_pcm_sample_rates) 
     auto cp_iter = codec_priorities_.find(codec_index);
     if (cp_iter != codec_priorities_.end()) {
       codec_priority = cp_iter->second;
+    } else if (codec_index == BTAV_A2DP_CODEC_INDEX_SOURCE_SSC) {
+      codec_priority = BTAV_A2DP_CODEC_PRIORITY_DISABLED;
     }
 
 #if !defined(UNIT_TESTS)
@@ -1262,6 +1270,8 @@ const char* A2DP_CodecName(const uint8_t* p_codec_info) {
       return "AAC-ELD";
     case CodecId::APTX_ADAPTIVE:
       return "aptX Adaptive";
+    case CodecId::SSC:
+      return "SSC";
     default:
       return "(unknown codec)";
   }
@@ -1322,6 +1332,8 @@ bool A2DP_CodecEquals(const uint8_t* p_codec_info_a, const uint8_t* p_codec_info
       return A2DP_VendorCodecEqualsAacEld(p_codec_info_a, p_codec_info_b);
     case bluetooth::a2dp::CodecId::APTX_ADAPTIVE:
       return A2DP_VendorCodecEqualsAptxAdaptive(p_codec_info_a, p_codec_info_b);
+    case bluetooth::a2dp::CodecId::SSC:
+      return A2DP_VendorCodecEqualsSsc(p_codec_info_a, p_codec_info_b);
 #endif
     default:
       break;
@@ -1360,6 +1372,8 @@ int A2DP_GetTrackSampleRate(const uint8_t* p_codec_info) {
       return A2DP_VendorGetTrackSampleRateAacEld(p_codec_info);
     case bluetooth::a2dp::CodecId::APTX_ADAPTIVE:
       return A2DP_VendorGetTrackSampleRateAptxAdaptive(p_codec_info);
+    case bluetooth::a2dp::CodecId::SSC:
+      return A2DP_VendorGetTrackSampleRateSsc(p_codec_info);
 #endif
     default:
       break;
@@ -1398,6 +1412,8 @@ int A2DP_GetTrackBitsPerSample(const uint8_t* p_codec_info) {
       return A2DP_VendorGetTrackBitsPerSampleAacEld(p_codec_info);
     case bluetooth::a2dp::CodecId::APTX_ADAPTIVE:
       return A2DP_VendorGetTrackBitsPerSampleAptxAdaptive(p_codec_info);
+    case bluetooth::a2dp::CodecId::SSC:
+      return A2DP_VendorGetTrackBitsPerSampleSsc(p_codec_info);
 #endif
     default:
       break;
@@ -1436,6 +1452,8 @@ int A2DP_GetTrackChannelCount(const uint8_t* p_codec_info) {
       return A2DP_VendorGetTrackChannelCountAacEld(p_codec_info);
     case bluetooth::a2dp::CodecId::APTX_ADAPTIVE:
       return A2DP_VendorGetTrackChannelCountAptxAdaptive(p_codec_info);
+    case bluetooth::a2dp::CodecId::SSC:
+      return A2DP_VendorGetTrackChannelCountSsc(p_codec_info);
 #endif
     default:
       break;
@@ -1495,6 +1513,8 @@ bool A2DP_GetPacketTimestamp(const uint8_t* p_codec_info, const uint8_t* p_data,
       return A2DP_VendorGetPacketTimestampAacEld(p_codec_info, p_data, p_timestamp);
     case bluetooth::a2dp::CodecId::APTX_ADAPTIVE:
       return A2DP_VendorGetPacketTimestampAptxAdaptive(p_codec_info, p_data, p_timestamp);
+    case bluetooth::a2dp::CodecId::SSC:
+      return A2DP_VendorGetPacketTimestampSsc(p_codec_info, p_data, p_timestamp);
 #endif
     default:
       break;
@@ -1655,6 +1675,8 @@ std::string A2DP_CodecIndexStr(btav_a2dp_codec_index_t codec_index) {
       return "AAC-ELD";
     case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
       return "aptX Adaptive";
+    case BTAV_A2DP_CODEC_INDEX_SOURCE_SSC:
+      return "SSC";
     case BTAV_A2DP_CODEC_INDEX_SOURCE_EXT_MIN:
     case BTAV_A2DP_CODEC_INDEX_SINK_EXT_MIN:
     case BTAV_A2DP_CODEC_INDEX_MAX:

@@ -42,7 +42,9 @@ import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothUuid;
 import android.bluetooth.BufferConstraints;
 import android.companion.CompanionDeviceManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -69,9 +71,12 @@ import com.android.internal.annotations.VisibleForTesting;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
+import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 
 /** Provides Bluetooth A2DP profile, as a service in the Bluetooth application. */
 public class A2dpService extends ConnectableProfile {
@@ -79,6 +84,15 @@ public class A2dpService extends ConnectableProfile {
 
     // TODO(b/240635097): remove in U
     private static final int SOURCE_CODEC_TYPE_OPUS = 6;
+
+    // SSC codecSpecific1 values: UHQ requested/active and UHQ not requested/not active
+    private static final long SSC_UHQ_ON = 2001;
+    private static final long SSC_UHQ_OFF = 2000;
+    // Per-device SSC UHQ choice, stored in device-protected storage (key: device address)
+    private static final String SSC_UHQ_PREFERENCE_FILE = "a2dp_ssc_uhq";
+    // Automatic UHQ requests per device between resets, so a request that is dropped is retried
+    // on the next codec status but never loops
+    @VisibleForTesting static final int SSC_UHQ_MAX_ATTEMPTS = 3;
 
     private final A2dpNativeInterface mNativeInterface;
     private final A2dpCodecConfig mA2dpCodecConfig;
@@ -97,8 +111,21 @@ public class A2dpService extends ConnectableProfile {
     private final ConcurrentMap<BluetoothDevice, A2dpStateMachine> mStateMachines =
             new ConcurrentHashMap<>();
 
-    // Devices whose stored codec is applied once AudioManager lists their output
-    private final Set<BluetoothDevice> mDeferredCodecIdPreferences = ConcurrentHashMap.newKeySet();
+    // A new link or a new user choice gets a new object. Work finishing on the old one
+    // cannot consume attempts or replace a deferred request on the new one.
+    private static final class CodecReplay {
+        volatile BluetoothCodecConfig manual;
+        // Only the serial executor touches these fields.
+        int attempts;
+        boolean deferredUhq;
+        boolean deferredCodec;
+    }
+
+    private final ConcurrentMap<BluetoothDevice, CodecReplay> mCodecReplays =
+            new ConcurrentHashMap<>();
+    private final ExecutorService mCodecExecutorService =
+            Executors.newSingleThreadExecutor(r -> new Thread(r, TAG + "-CodecReplay"));
+    private volatile Executor mCodecExecutor = mCodecExecutorService;
 
     // Protect setActiveDevice()/removeActiveDevice() so all invoked is handled sequentially
     private final Object mActiveSwitchingGuard = new Object();
@@ -199,7 +226,7 @@ public class A2dpService extends ConnectableProfile {
             mAudioManager.unregisterAudioDeviceCallback(mAudioManagerAudioDeviceCallback);
         }
         mAudioManager.unregisterAudioDeviceCallback(mCodecPreferenceAudioDeviceCallback);
-        mDeferredCodecIdPreferences.clear();
+        stopSscUhqRequests();
 
         // Step 6: Cleanup native interface
         mNativeInterface.cleanup();
@@ -738,17 +765,244 @@ public class A2dpService extends ConnectableProfile {
             Log.e(TAG, "setCodecConfigPreference: Codec config can't be null");
             return;
         }
-        BluetoothCodecStatus codecStatus = getCodecStatus(device);
-        if (codecStatus == null) {
+        CodecReplay previous = mCodecReplays.get(device);
+        BluetoothCodecStatus status = getCodecStatus(device);
+        if (status == null) {
             Log.e(TAG, "setCodecConfigPreference: Codec status is null");
             return;
         }
-        BluetoothCodecType codecType = codecConfig.getExtendedCodecType();
-        if (codecType != null
-                && codecConfig.getCodecPriority() == BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST) {
-            getStorage().setA2dpCodecIdPreference(device, codecType.getCodecId());
+        if (previous == null || !isCurrent(device, previous)) {
+            return;
         }
-        mA2dpCodecConfig.setCodecConfigPreference(device, codecStatus, codecConfig);
+        if (!status.isCodecConfigSelectable(codecConfig)
+                || status.getCodecsSelectableCapabilities().stream()
+                        .noneMatch(BluetoothCodecConfig::isMandatoryCodec)) {
+            return;
+        }
+        CodecReplay replay = new CodecReplay();
+        replay.manual = codecConfig;
+        synchronized (mCodecReplays) {
+            if (!mCodecReplays.replace(device, previous, replay)) {
+                return;
+            }
+            BluetoothCodecType codecType = codecConfig.getExtendedCodecType();
+            if (codecType != null
+                    && codecConfig.getCodecPriority()
+                            == BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST) {
+                getStorage().setA2dpCodecIdPreference(device, codecType.getCodecId());
+            }
+            updateSscUhqPreference(device, codecConfig);
+        }
+        BluetoothDevice target = device;
+        executeCodecReplay(() -> applyManualRequest(target, replay));
+    }
+
+    @VisibleForTesting
+    void stopSscUhqRequests() {
+        mCodecExecutorService.shutdownNow();
+        mCodecReplays.clear();
+    }
+
+    @VisibleForTesting
+    void setSscUhqExecutor(Executor executor) {
+        mCodecExecutor = requireNonNull(executor);
+    }
+
+    @VisibleForTesting
+    int getDeferredCodecReplayCount(BluetoothDevice device) {
+        CodecReplay replay = mCodecReplays.get(device);
+        return replay == null ? 0 : (replay.deferredUhq ? 1 : 0) + (replay.deferredCodec ? 1 : 0);
+    }
+
+    private static boolean isSscCodec(BluetoothCodecConfig codecConfig) {
+        BluetoothCodecType codecType =
+                codecConfig == null ? null : codecConfig.getExtendedCodecType();
+        return codecType != null && codecType.getCodecId() == BluetoothCodecType.CODEC_ID_SSC;
+    }
+
+    private SharedPreferences getSscUhqPreferences() {
+        return getAdapterService()
+                .createDeviceProtectedStorageContext()
+                .getSharedPreferences(SSC_UHQ_PREFERENCE_FILE, Context.MODE_PRIVATE);
+    }
+
+    @VisibleForTesting
+    boolean getSscUhqPreference(BluetoothDevice device) {
+        return getSscUhqPreferences().getBoolean(device.getAddress(), false);
+    }
+
+    /** Returns the stored UHQ choice of a device, or null when the user never made one. */
+    private Boolean getStoredSscUhqChoice(BluetoothDevice device) {
+        SharedPreferences preferences = getSscUhqPreferences();
+        String address = device.getAddress();
+        return preferences.contains(address) ? preferences.getBoolean(address, false) : null;
+    }
+
+    /** Remembers the UHQ choice of an SSC request: on, off, or unchanged. */
+    private void updateSscUhqPreference(BluetoothDevice device, BluetoothCodecConfig codecConfig) {
+        if (!isSscCodec(codecConfig)) {
+            return;
+        }
+        long preference = codecConfig.getCodecSpecific1();
+        int sampleRate = codecConfig.getSampleRate();
+        boolean enabled;
+        if (preference == SSC_UHQ_ON || preference == SSC_UHQ_OFF) {
+            enabled = preference == SSC_UHQ_ON;
+        } else if (sampleRate == BluetoothCodecConfig.SAMPLE_RATE_96000) {
+            enabled = true;
+        } else if (sampleRate == BluetoothCodecConfig.SAMPLE_RATE_44100
+                || sampleRate == BluetoothCodecConfig.SAMPLE_RATE_48000) {
+            enabled = false;
+        } else {
+            return;
+        }
+        getSscUhqPreferences().edit().putBoolean(device.getAddress(), enabled).apply();
+    }
+
+    private void executeCodecReplay(Runnable task) {
+        try {
+            mCodecExecutor.execute(task);
+        } catch (RejectedExecutionException e) {
+            Log.w(TAG, "Codec replay dropped");
+        }
+    }
+
+    private boolean isCurrent(BluetoothDevice device, CodecReplay replay) {
+        return !mCodecExecutorService.isShutdown()
+                && !Thread.currentThread().isInterrupted()
+                && getConnectionState(device) == STATE_CONNECTED
+                && getAdapterService().getBondState(device) == BluetoothDevice.BOND_BONDED
+                && mCodecReplays.get(device) == replay;
+    }
+
+    private void applyManualRequest(BluetoothDevice device, CodecReplay replay) {
+        BluetoothCodecConfig request = replay.manual;
+        if (request == null || !isCurrent(device, replay) || !hasA2dpOutput(device)) {
+            return;
+        }
+        BluetoothCodecStatus status = getCodecStatus(device);
+        if (status == null || !isCurrent(device, replay)) {
+            return;
+        }
+        // The previous native request can still be awaiting its status notification.
+        boolean sent = mA2dpCodecConfig.setCodecConfigPreference(device, status, request, true);
+        if (sent && !isSscCodec(request)) {
+            replay.attempts = SSC_UHQ_MAX_ATTEMPTS;
+        }
+        replay.manual = null;
+    }
+
+    // The state machine retains the previous status across disconnects. Only a new report
+    // establishes a replay target for this link.
+    boolean sscCodecStatusUpdated(BluetoothDevice device, BluetoothCodecStatus status) {
+        int state = getConnectionState(device);
+        if (mCodecExecutorService.isShutdown()
+                || (state != STATE_CONNECTING && state != STATE_CONNECTED)) {
+            return false;
+        }
+        CodecReplay first = new CodecReplay();
+        CodecReplay replay = mCodecReplays.computeIfAbsent(device, d -> first);
+        if (!isSscCodec(status.getCodecConfig())) {
+            executeCodecReplay(
+                    () -> {
+                        replay.attempts = 0;
+                        replay.deferredUhq = false;
+                    });
+        } else if (state == STATE_CONNECTED) {
+            queueSscUhq(device, replay, status);
+        }
+        return replay == first;
+    }
+
+    private void queueSscUhq(
+            BluetoothDevice device, CodecReplay replay, BluetoothCodecStatus status) {
+        if (createSscUhqRequest(status, getStoredSscUhqChoice(device)) != null
+                && getOptionalCodecsEnabled(device)
+                        != BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED) {
+            executeCodecReplay(() -> requestSscUhq(device, replay));
+        }
+    }
+
+    private void requestSscUhq(BluetoothDevice device, CodecReplay replay) {
+        replay.deferredUhq = false;
+        if (!isCurrent(device, replay)
+                || replay.manual != null
+                || replay.attempts >= SSC_UHQ_MAX_ATTEMPTS) {
+            return;
+        }
+        long codecId = getStorage().getA2dpCodecIdPreference(device);
+        if (codecId != BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE
+                && codecId != BluetoothCodecType.CODEC_ID_SSC) {
+            return;
+        }
+        BluetoothCodecStatus status = getCodecStatus(device);
+        if (status == null) {
+            return;
+        }
+        BluetoothCodecConfig request = createSscUhqRequest(status, getStoredSscUhqChoice(device));
+        if (request == null) {
+            return;
+        }
+        if (!hasA2dpOutput(device)) {
+            replay.deferredUhq =
+                    getOptionalCodecsEnabled(device) != BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED;
+            return;
+        }
+        if (status.equals(getCodecStatus(device))
+                && getOptionalCodecsEnabled(device) != BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED
+                && isCurrent(device, replay)
+                && mA2dpCodecConfig.setCodecConfigPreference(device, status, request)) {
+            replay.attempts++;
+        }
+    }
+
+    /**
+     * Builds the request that makes the active UHQ state follow the stored choice, for a codec
+     * status whose current codec is SSC. Returns null when no request applies.
+     *
+     * <ul>
+     *   <li>Choice on, UHQ not active, an SSC capability with 96 kHz: the UHQ on request.
+     *   <li>Choice off, UHQ active: the UHQ off request, sample rate and bits left to the stack.
+     *   <li>No stored choice (null): nothing, a UHQ the peer chose stays.
+     * </ul>
+     */
+    @VisibleForTesting
+    static BluetoothCodecConfig createSscUhqRequest(
+            BluetoothCodecStatus codecStatus, Boolean storedChoice) {
+        BluetoothCodecConfig codecConfig = codecStatus.getCodecConfig();
+        if (storedChoice == null || !isSscCodec(codecConfig)) {
+            return null;
+        }
+        boolean uhqActive = codecConfig.getCodecSpecific1() == SSC_UHQ_ON;
+        if (storedChoice == uhqActive) {
+            return null;
+        }
+        for (BluetoothCodecConfig capability : codecStatus.getCodecsSelectableCapabilities()) {
+            if (!isSscCodec(capability)) {
+                continue;
+            }
+            if (!storedChoice) {
+                return new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(capability.getExtendedCodecType())
+                        .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                        .setSampleRate(BluetoothCodecConfig.SAMPLE_RATE_NONE)
+                        .setBitsPerSample(BluetoothCodecConfig.BITS_PER_SAMPLE_NONE)
+                        .setChannelMode(codecConfig.getChannelMode())
+                        .setCodecSpecific1(SSC_UHQ_OFF)
+                        .build();
+            }
+            if ((capability.getSampleRate() & BluetoothCodecConfig.SAMPLE_RATE_96000) != 0) {
+                return new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(capability.getExtendedCodecType())
+                        .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                        .setSampleRate(BluetoothCodecConfig.SAMPLE_RATE_96000)
+                        .setBitsPerSample(BluetoothCodecConfig.BITS_PER_SAMPLE_32)
+                        .setChannelMode(codecConfig.getChannelMode())
+                        .setCodecSpecific1(SSC_UHQ_ON)
+                        .build();
+            }
+        }
+        return null;
     }
 
     /**
@@ -858,16 +1112,37 @@ public class A2dpService extends ConnectableProfile {
      */
     public void setOptionalCodecsEnabled(
             BluetoothDevice device, @OptionalCodecsPreferenceStatus int value) {
-        getStorage().setA2dpOptionalCodecsEnabled(device, value);
-        if (Flags.a2dpMergeOptionalCodecsEnableDisableApi()) {
-            switch (value) {
-                case BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED -> enableOptionalCodecs(device);
-                case BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED -> disableOptionalCodecs(device);
-                // OPTIONAL_CODECS_PREF_UNKNOWN Enable optional codec by default.
-                default -> {
-                    enableOptionalCodecs(device);
-                }
+        synchronized (mCodecReplays) {
+            // Publish the HD setting before a new replay can see a cleared codec choice.
+            getStorage().setA2dpOptionalCodecsEnabled(device, value);
+            long codecId = getStorage().getA2dpCodecIdPreference(device);
+            boolean mandatory = codecId == BluetoothCodecType.CODEC_ID_SBC;
+            boolean disabled = value == BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED;
+            boolean conflicts =
+                    codecId != BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE
+                            && ((value == BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED && mandatory)
+                                    || (disabled && !mandatory));
+            if (conflicts) {
+                getStorage()
+                        .setA2dpCodecIdPreference(
+                                device, BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE);
             }
+            // A saved UHQ choice can have pending work even without a saved codec ID.
+            if (disabled || conflicts) {
+                mCodecReplays.replace(device, new CodecReplay());
+            }
+        }
+        if (Flags.a2dpMergeOptionalCodecsEnableDisableApi()) {
+            applyOptionalCodecsEnabled(device, value);
+        }
+    }
+
+    private void applyOptionalCodecsEnabled(
+            BluetoothDevice device, @OptionalCodecsPreferenceStatus int value) {
+        if (value == BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED) {
+            disableOptionalCodecs(device);
+        } else {
+            enableOptionalCodecs(device);
         }
     }
 
@@ -1059,8 +1334,11 @@ public class A2dpService extends ConnectableProfile {
     }
 
     private boolean hasA2dpOutput(BluetoothDevice device) {
-        for (AudioDeviceInfo output :
-                mAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+        AudioDeviceInfo[] outputs = mAudioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        if (outputs == null) {
+            return false;
+        }
+        for (AudioDeviceInfo output : outputs) {
             if (isA2dpOutput(output)
                     && device.getAddress().equalsIgnoreCase(output.getAddress())) {
                 return true;
@@ -1076,12 +1354,27 @@ public class A2dpService extends ConnectableProfile {
                 if (!isA2dpOutput(added)) {
                     continue;
                 }
-                for (BluetoothDevice device : mDeferredCodecIdPreferences) {
-                    if (device.getAddress().equalsIgnoreCase(added.getAddress())) {
-                        applyCodecIdPreference(device);
-                    }
-                }
+                mCodecReplays.forEach(
+                        (device, replay) -> {
+                            if (device.getAddress().equalsIgnoreCase(added.getAddress())) {
+                                // Queue behind any in-progress output query.
+                                executeCodecReplay(() -> resumeCodecReplay(device, replay));
+                            }
+                        });
             }
+        }
+    }
+
+    private void resumeCodecReplay(BluetoothDevice device, CodecReplay replay) {
+        if (replay.manual != null) {
+            applyManualRequest(device, replay);
+            return;
+        }
+        if (replay.deferredCodec) {
+            applyCodecIdPreference(device, replay);
+        }
+        if (replay.deferredUhq) {
+            requestSscUhq(device, replay);
         }
     }
 
@@ -1273,6 +1566,10 @@ public class A2dpService extends ConnectableProfile {
                 || (Flags.manageBondsByTransport() && transport == BluetoothDevice.TRANSPORT_LE)) {
             return;
         }
+        synchronized (mCodecReplays) {
+            mCodecReplays.remove(device);
+            getSscUhqPreferences().edit().remove(device.getAddress()).apply();
+        }
         synchronized (mStateMachines) {
             A2dpStateMachine sm = mStateMachines.get(device);
             if (sm == null) {
@@ -1295,6 +1592,7 @@ public class A2dpService extends ConnectableProfile {
             Log.i(TAG, "removeStateMachine: removing state machine for device: " + device);
             sm.doQuit();
             mStateMachines.remove(device);
+            mCodecReplays.remove(device);
         }
     }
 
@@ -1339,28 +1637,25 @@ public class A2dpService extends ConnectableProfile {
             setSupportsOptionalCodecs(device, supportsOptional);
         }
         if (supportsOptional) {
-            int enabled = getOptionalCodecsEnabled(device);
-            if (Flags.a2dpMergeOptionalCodecsEnableDisableApi()) {
-                if (enabled == BluetoothA2dp.OPTIONAL_CODECS_PREF_UNKNOWN) {
-                    // Enable optional codec by default.
-                    setOptionalCodecsEnabled(device, BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED);
-                } else {
-                    setOptionalCodecsEnabled(device, enabled);
-                }
-            } else {
-                switch (enabled) {
-                    case BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED -> enableOptionalCodecs(device);
-                    case BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED ->
-                            disableOptionalCodecs(device);
-                    // OPTIONAL_CODECS_PREF_UNKNOWN Enable optional codec by default.
-                    default -> {
-                        setOptionalCodecsEnabled(
-                                device, BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED);
-                        enableOptionalCodecs(device);
+            int enabled;
+            // Keep reconnect from writing back a preference read before an explicit HD change.
+            synchronized (mCodecReplays) {
+                enabled = getOptionalCodecsEnabled(device);
+                boolean unknown = enabled == BluetoothA2dp.OPTIONAL_CODECS_PREF_UNKNOWN;
+                if (unknown || Flags.a2dpMergeOptionalCodecsEnableDisableApi()) {
+                    if (unknown) {
+                        enabled = BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED;
                     }
+                    getStorage().setA2dpOptionalCodecsEnabled(device, enabled);
                 }
             }
-            applyCodecIdPreference(device);
+            applyOptionalCodecsEnabled(device, enabled);
+            CodecReplay replay = mCodecReplays.get(device);
+            if (replay != null
+                    && getStorage().getA2dpCodecIdPreference(device)
+                            != BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE) {
+                executeCodecReplay(() -> applyCodecIdPreference(device, replay));
+            }
         }
     }
 
@@ -1374,9 +1669,9 @@ public class A2dpService extends ConnectableProfile {
      *
      * @param device is the remote bluetooth device
      */
-    private void applyCodecIdPreference(BluetoothDevice device) {
-        mDeferredCodecIdPreferences.remove(device);
-        if (getConnectionState(device) != STATE_CONNECTED) {
+    private void applyCodecIdPreference(BluetoothDevice device, CodecReplay replay) {
+        replay.deferredCodec = false;
+        if (replay.manual != null || !isCurrent(device, replay)) {
             return;
         }
         long codecId = getStorage().getA2dpCodecIdPreference(device);
@@ -1401,17 +1696,18 @@ public class A2dpService extends ConnectableProfile {
             return;
         }
         if (!hasA2dpOutput(device)) {
-            mDeferredCodecIdPreferences.add(device);
+            replay.deferredCodec = true;
             return;
         }
-        Log.i(TAG, "applyCodecIdPreference(" + device + "): codec " + codecId);
-        mA2dpCodecConfig.setCodecConfigPreference(
-                device,
-                codecStatus,
+        BluetoothCodecConfig request =
                 new BluetoothCodecConfig.Builder()
                         .setExtendedCodecType(selectable.getExtendedCodecType())
                         .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
-                        .build());
+                        .build();
+        if (isCurrent(device, replay)
+                && mA2dpCodecConfig.setCodecConfigPreference(device, codecStatus, request)) {
+            replay.deferredUhq = false;
+        }
     }
 
     private static boolean hasCodecId(BluetoothCodecConfig config, long codecId) {
@@ -1449,7 +1745,24 @@ public class A2dpService extends ConnectableProfile {
     }
 
     void handleConnectionStateChanged(BluetoothDevice device, int fromState, int toState) {
-        mHandler.post(() -> connectionStateChanged(device, fromState, toState));
+        // Invalidate before the next codec event, even if the handler runs after reconnect.
+        if (device != null && fromState != toState && toState == STATE_DISCONNECTED) {
+            mCodecReplays.remove(device);
+        }
+        CodecReplay replay =
+                device != null && fromState != toState && toState == STATE_CONNECTED
+                        ? mCodecReplays.get(device)
+                        : null;
+        mHandler.post(
+                () -> {
+                    connectionStateChanged(device, fromState, toState);
+                    if (replay != null && mCodecReplays.get(device) == replay) {
+                        BluetoothCodecStatus status = getCodecStatus(device);
+                        if (status != null && isSscCodec(status.getCodecConfig())) {
+                            queueSscUhq(device, replay, status);
+                        }
+                    }
+                });
     }
 
     void connectionStateChanged(BluetoothDevice device, int fromState, int toState) {
@@ -1469,7 +1782,6 @@ public class A2dpService extends ConnectableProfile {
 
         // Check if the device is disconnected - if unbond, remove the state machine
         if (toState == STATE_DISCONNECTED) {
-            mDeferredCodecIdPreferences.remove(device);
             if (getAdapterService().getBondState(device) == BluetoothDevice.BOND_NONE) {
                 removeStateMachine(device);
             }
