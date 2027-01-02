@@ -25,9 +25,12 @@ import android.bluetooth.BluetoothSocket;
 import android.bluetooth.BluetoothSocketSettings;
 import android.bluetooth.IBluetoothSocketManager;
 import android.content.AttributionSource;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageManager;
 import android.os.Binder;
 import android.os.ParcelFileDescriptor;
 import android.os.ParcelUuid;
+import android.os.UserHandle;
 import android.util.Log;
 
 import com.android.bluetooth.BluetoothStatsLog;
@@ -39,6 +42,19 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
     private static final String TAG = BluetoothSocketManagerBinder.class.getSimpleName();
 
     private static final int INVALID_FD = -1;
+
+    private static final int AACP_PSM = 0x1001;
+    private static final int AACP_TAP = 0x11000;
+    private static final int SECURE = 3; // BTSOCK_FLAG_ENCRYPT | BTSOCK_FLAG_AUTH
+
+    // Only the native socket dispatcher may select LE CoC. See bt_sock.h.
+    private static final int LE_COC = 1 << 5;
+    private static final int L2CAP_TAP = 1 << 27;
+    private static final int L2CAP_PREEMPTIBLE = 1 << 28;
+    // Also mask bits 29 and 30 reserved for local RFCOMM policies.
+    private static final int PRIVATE_FLAGS =
+            LE_COC | L2CAP_TAP | L2CAP_PREEMPTIBLE | (1 << 29) | (1 << 30);
+    private static final String BT_HELPER_PACKAGE = "com.android.bluetooth.bthelper";
 
     private AdapterService mService;
 
@@ -63,6 +79,14 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
         if (!PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
+        if (type == BluetoothSocket.TYPE_L2CAP && port == AACP_TAP) {
+            return connectTap(device, uuid, flag);
+        }
+        if (invalidPort(type, port, false)) {
+            return null;
+        }
+
+        int flags = clientSocketFlags(type, port, flag, BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD);
 
         String brEdrAddress = mService.getBrEdrAddress(device);
         String leDeviceAddr = device.getAddress();
@@ -93,7 +117,7 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 type,
                                 Util.uuidToByteArray(uuid),
                                 port,
-                                flag,
+                                flags,
                                 Binder.getCallingUid(),
                                 0,
                                 "",
@@ -117,7 +141,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (!PermissionUtil.enforceConnectForPreflight(mService, source)) {
+        if (invalidPort(type, port, false)
+                || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
 
@@ -150,7 +175,7 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 type,
                                 Util.uuidToByteArray(uuid),
                                 port,
-                                flag,
+                                clientSocketFlags(type, port, flag, dataPath),
                                 Binder.getCallingUid(),
                                 dataPath,
                                 socketName,
@@ -169,7 +194,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (!PermissionUtil.enforceConnectForPreflight(mService, source)) {
+        if (invalidPort(type, port, true)
+                || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
 
@@ -191,7 +217,7 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 serviceName,
                                 Util.uuidToByteArray(uuid),
                                 port,
-                                flag,
+                                flag & ~PRIVATE_FLAGS,
                                 Binder.getCallingUid(),
                                 0,
                                 "",
@@ -215,7 +241,8 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
             @NonNull AttributionSource source) {
         enforceActiveUser();
 
-        if (!PermissionUtil.enforceConnectForPreflight(mService, source)) {
+        if (invalidPort(type, port, true)
+                || !PermissionUtil.enforceConnectForPreflight(mService, source)) {
             return null;
         }
 
@@ -244,7 +271,7 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
                                 serviceName,
                                 Util.uuidToByteArray(uuid),
                                 port,
-                                flag,
+                                flag & ~PRIVATE_FLAGS,
                                 Binder.getCallingUid(),
                                 dataPath,
                                 socketName,
@@ -263,6 +290,79 @@ class BluetoothSocketManagerBinder extends IBluetoothSocketManager.Stub {
         }
 
         mService.getNative().requestMaximumTxDataLength(device);
+    }
+
+    private static boolean invalidPort(int type, int port, boolean listen) {
+        if (type != BluetoothSocket.TYPE_L2CAP && type != BluetoothSocket.TYPE_LE) {
+            return false;
+        }
+        // Keep the server allocation sentinels. Never let an int alias a PSM by truncation.
+        return port > 0xffff
+                || (listen ? port < BluetoothAdapter.SOCKET_CHANNEL_AUTO_STATIC_NO_SDP : port <= 0);
+    }
+
+    private ParcelFileDescriptor connectTap(BluetoothDevice device, ParcelUuid uuid, int flags) {
+        if ((flags & SECURE) != SECURE || !callerIsBtHelper()) {
+            return null;
+        }
+        String address = device.getAddress();
+        if (!BluetoothAdapter.checkBluetoothAddress(address)
+                || !address.equals(mService.getBrEdrAddress(device))
+                || mService.getBondState(device) != BluetoothDevice.BOND_BONDED
+                || (mService.getConnectionState(device)
+                                & BluetoothDevice.CONNECTION_STATE_ENCRYPTED_BREDR)
+                        == 0) {
+            return null;
+        }
+        return marshalFd(
+                mService.getNative()
+                        .connectSocket(
+                                Util.getBytesFromAddress(address),
+                                BluetoothSocket.TYPE_L2CAP,
+                                Util.uuidToByteArray(uuid),
+                                AACP_PSM,
+                                SECURE | L2CAP_TAP,
+                                Binder.getCallingUid(),
+                                BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD,
+                                "",
+                                0,
+                                0,
+                                0));
+    }
+
+    private int clientSocketFlags(int type, int port, int flags, int dataPath) {
+        flags &= ~PRIVATE_FLAGS;
+        if (dataPath != BluetoothSocketSettings.DATA_PATH_NO_OFFLOAD) {
+            return flags;
+        }
+        if (type == BluetoothSocket.TYPE_L2CAP && port == AACP_PSM && callerIsBtHelper()) {
+            return flags | L2CAP_PREEMPTIBLE;
+        }
+        return flags;
+    }
+
+    private boolean callerIsBtHelper() {
+        if (!PermissionUtil.callerHasPrivileged(mService)) {
+            return false;
+        }
+        int uid = Binder.getCallingUid();
+        PackageManager pm =
+                mService.createContextAsUser(UserHandle.getUserHandleForUid(uid), 0)
+                        .getPackageManager();
+        String[] packages = pm.getPackagesForUid(uid);
+        if (packages == null || packages.length != 1 || !BT_HELPER_PACKAGE.equals(packages[0])) {
+            return false;
+        }
+        try {
+            ApplicationInfo app = pm.getApplicationInfo(BT_HELPER_PACKAGE, 0);
+            return app.uid == uid
+                    && (app.flags & ApplicationInfo.FLAG_SYSTEM) != 0
+                    && pm.checkSignatures("android", BT_HELPER_PACKAGE)
+                            == PackageManager.SIGNATURE_MATCH;
+        } catch (PackageManager.NameNotFoundException e) {
+            // The package may have disappeared since the UID lookup.
+            return false;
+        }
     }
 
     private void enforceActiveUser() {

@@ -17,18 +17,23 @@
 
 #include "btif_sock_l2cap.h"
 
+#include <base/functional/bind.h>
 #include <bluetooth/log.h>
 #include <bluetooth/sysprop.h>
 #include <bluetooth/types/address.h>
 #include <com_android_bluetooth_flags.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
+#include <functional>
+#include <map>
 #include <mutex>
 
 #include "bta/include/bta_jv_api.h"
@@ -38,6 +43,7 @@
 #include "btif/include/btif_sock_thread.h"
 #include "btif/include/btif_sock_util.h"
 #include "btif/include/btif_uid.h"
+#include "btif_sock_aacp.h"
 #include "btif_sock_l2cap_test.h"
 #include "btif_status.h"
 #include "common/time_util.h"
@@ -48,8 +54,13 @@
 #include "osi/include/allocator.h"
 #include "osi/include/osi.h"
 #include "stack/include/bt_hdr.h"
+#include "stack/include/bt_types.h"
 #include "stack/include/btm_client_interface.h"
+#include "stack/include/btm_sec_api.h"
+#include "stack/include/gap_api.h"
+#include "stack/include/l2cap_interface.h"
 #include "stack/include/l2cdefs.h"
+#include "stack/include/main_thread.h"
 #include "stack/l2cap/l2c_int.h"
 
 using namespace bluetooth;
@@ -58,6 +69,11 @@ struct packet {
   struct packet *next, *prev;
   uint32_t len;
   uint8_t* data;
+};
+
+struct HelperChannel {
+  uint16_t cid;
+  uint64_t generation;
 };
 
 typedef struct l2cap_socket {
@@ -83,6 +99,14 @@ typedef struct l2cap_socket {
   unsigned outgoing_congest : 1;  // should we hold?
   unsigned server_psm_sent : 1;   // The server shall only send PSM once.
   bool is_le_coc;                 // is le connection oriented channel?
+  bool aacp_client;  // Outgoing software Classic only. Accepted sockets also have server == 0.
+  bool preemptible;
+  bool owner_motion;
+  bool owner_stopping;
+  uint32_t stop_req;
+  uint64_t last_rx;
+  uint32_t waiting_for;
+  HelperChannel helper_channel;
   uint16_t rx_mtu;
   uint16_t tx_mtu;
   // Cumulative number of bytes transmitted on this socket
@@ -109,7 +133,32 @@ static void on_srv_l2cap_psm_connect_offload_l(tBTA_JV_L2CAP_OPEN* p_open, l2cap
 static std::mutex state_lock;
 
 static l2cap_socket* socks = nullptr;
+// INIT and delayed tasks can outlive cleanup. Do not restart IDs on re-init.
 static uint32_t last_sock_id = 0;
+
+using YieldClock = std::chrono::steady_clock;
+struct RetiringHelper {
+  RawAddress addr;
+  HelperChannel channel;
+  YieldClock::time_point deadline;
+  bool init_failed;
+};
+
+// Protected by state_lock. A second client joins the same wait, even if the first has closed.
+static std::map<uint32_t, RetiringHelper> retiring_helpers;
+static bluetooth::testing::L2capYieldHooks* yield_hooks = nullptr;
+
+static uint64_t channel_generation(uint16_t cid) {
+  return yield_hooks ? yield_hooks->generation(cid)
+                     : stack::l2cap::get_interface().L2CA_GetChannelGeneration(cid);
+}
+
+// JV reports INIT on the main thread with a live GAP handle. Classic OPEN has no CID.
+static HelperChannel helper_channel(uint16_t handle) {
+  const uint16_t cid = yield_hooks ? yield_hooks->local_cid(handle) : GAP_ConnGetL2CAPCid(handle);
+  return {cid, channel_generation(cid)};
+}
+
 static uid_set_t* uid_set = nullptr;
 static int pth = -1;
 
@@ -231,6 +280,320 @@ static l2cap_socket* btsock_l2cap_find_by_id_l(uint32_t id) {
   return sock;
 }
 
+// Protected by state_lock. Local endpoints are never JV clients or candidates for yield.
+struct Tap {
+  int fd = -1;
+  uint32_t id = 0;
+  aacp::Packet battery;
+  aacp::Packet information;
+  std::optional<aacp::Motion> request;
+  std::optional<aacp::Command> stop;
+  uint64_t posted = 0;
+  bool start = false;
+  uint8_t active_service = 0;
+  uint32_t start_carrier = 0;  // Valid while stop is set.
+
+  void detach() {
+    if (fd >= 0) {
+      shutdown(fd, SHUT_RDWR);
+      close(fd);
+      fd = -1;
+    }
+    id = 0;
+    request.reset();
+    start = false;
+  }
+
+  bool send_record(const void* data, size_t size, bool lossy = false) const {
+    if (!size) {
+      return true;
+    }
+    auto sent = send(fd, data, size, MSG_NOSIGNAL | MSG_DONTWAIT);
+    return sent == static_cast<ssize_t>(size) ||
+           (lossy && sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK));
+  }
+};
+
+static std::map<RawAddress, Tap> taps;
+static uint64_t tap_serial = 0;
+
+static bool regular(const l2cap_socket* sock) {
+  return sock->connected && sock->aacp_client && !sock->preemptible;
+}
+
+static bool secure_classic(const RawAddress& addr) {
+  if (yield_hooks && yield_hooks->secure) {
+    return yield_hooks->secure(addr);
+  }
+  const auto& security = get_security_client_interface();
+  return security.BTM_IsEncrypted(addr, BT_TRANSPORT_BR_EDR) &&
+         security.BTM_IsBonded(addr, BT_TRANSPORT_BR_EDR);
+}
+
+static BT_HDR* malloc_l2cap_buf(uint16_t len);
+static uint8_t* get_l2cap_sdu_start_ptr(BT_HDR* msg);
+static void update_motion_l(const RawAddress& addr, Tap& tap);
+
+static l2cap_socket* motion_target_l(const RawAddress& addr) {
+  l2cap_socket* target = nullptr;
+  for (auto* s = socks; s; s = s->next) {
+    if (!regular(s) || s->addr != addr) {
+      continue;
+    }
+    if (s->owner_motion) {
+      return nullptr;
+    }
+    if (s->last_rx && (!target || s->last_rx > target->last_rx)) {
+      target = s;
+    }
+  }
+  if (!target || target->outgoing_congest) {
+    return nullptr;
+  }
+  return target;
+}
+
+// Run on the stack thread. Resolve the live recipient at execution, never queue a write
+// against a recyclable GAP handle. GAP can call back synchronously, so release state_lock.
+static void write_motion(RawAddress addr, uint64_t serial) {
+  std::unique_lock lock(state_lock);
+  auto it = taps.find(addr);
+  if (it == taps.end() || it->second.posted != serial) {
+    return;
+  }
+  Tap& tap = it->second;
+  tap.posted = 0;
+  auto* target = motion_target_l(addr);
+  if (!target) {
+    return;
+  }
+  const bool stopping =
+          tap.stop && (!tap.request || tap.active_service != tap.request->start[17]);
+  if (!stopping && !tap.start) {
+    return;
+  }
+  const int handle = target->handle;
+  const auto channel = target->helper_channel;
+  const auto current_channel = handle < 0 ? HelperChannel{} : helper_channel(handle);
+  if (handle < 0 || target->tx_mtu < aacp::Command{}.size() || !secure_classic(addr) ||
+      !channel.generation || current_channel.cid != channel.cid ||
+      current_channel.generation != channel.generation) {
+    tap.detach();
+    tap.stop.reset();
+    return;
+  }
+  auto command = stopping ? *tap.stop : tap.request->start;
+  if (stopping) {
+    tap.stop.reset();
+  } else {
+    tap.start = false;
+    tap.active_service = command[17];
+    tap.stop = tap.request->stop;
+    // GAP may close the carrier synchronously while the lock is released.
+    tap.start_carrier = target->id;
+  }
+  const auto session = target->id;
+  std::function<bool(int, aacp::Bytes)> write;
+  if (yield_hooks) {
+    write = yield_hooks->write;
+  }
+  lock.unlock();
+  bool success;
+  if (write) {
+    success = write(handle, command);
+  } else {
+    BT_HDR* buffer = malloc_l2cap_buf(command.size());
+    buffer->event = BT_EVT_TO_BTU_SP_DATA;
+    memcpy(get_l2cap_sdu_start_ptr(buffer), command.data(), command.size());
+    success = GAP_ConnWriteData(handle, buffer) == BT_PASS;
+  }
+  lock.lock();
+  auto* current = btsock_l2cap_find_by_id_l(session);
+  if (!current || !regular(current) || current->addr != addr) {
+    return;
+  }
+  auto& live = taps.at(addr);
+  if (!success) {
+    live.detach();
+    live.stop.reset();
+  } else {
+    update_motion_l(addr, live);
+  }
+}
+
+static void update_motion_l(const RawAddress& addr, Tap& tap) {
+  if (tap.posted || (!tap.start && (!tap.stop || tap.request))) {
+    return;
+  }
+  if (!motion_target_l(addr)) {
+    return;
+  }
+  tap.posted = ++tap_serial;
+  auto task = base::BindOnce(write_motion, addr, tap.posted);
+  if (!(yield_hooks ? yield_hooks->post_motion(std::move(task))
+                    : do_in_main_thread(std::move(task)) == BtifStatus())) {
+    tap.posted = 0;
+    tap.detach();
+    tap.stop.reset();
+  }
+}
+
+static void owner_closed_l(l2cap_socket* sock) {
+  if (!regular(sock)) {
+    return;
+  }
+  auto it = taps.find(sock->addr);
+  if (it == taps.end()) {
+    return;
+  }
+  auto& tap = it->second;
+  for (auto* s = socks; s; s = s->next) {
+    if (regular(s) && s->addr == sock->addr) {
+      const bool carrier = tap.stop && tap.start_carrier == sock->id;
+      if (carrier) {
+        tap.stop.reset();
+      }
+      if ((carrier || sock->owner_motion) && tap.request) {
+        tap.start = true;
+      }
+      update_motion_l(sock->addr, tap);
+      return;
+    }
+  }
+  tap.detach();
+  taps.erase(it);
+}
+
+static void owner_sent_l(l2cap_socket* sock, aacp::Bytes p, uint32_t req_id) {
+  if (!regular(sock) || !aacp::opcode(p, 0x17)) {
+    return;
+  }
+  // Both start forms (including a two-byte sequence) and unknown settings take priority.
+  sock->owner_motion = true;
+  sock->owner_stopping = aacp::owner_stop(p);
+  sock->stop_req = req_id;
+  taps[sock->addr].stop.reset();
+}
+
+static void owner_received_l(l2cap_socket* sock, aacp::Bytes p) {
+  if (!regular(sock) || sock->handle < 0 || p.empty()) {
+    return;
+  }
+  auto& tap = taps[sock->addr];
+  if (!secure_classic(sock->addr)) {
+    tap.detach();
+    tap.stop.reset();
+    tap.battery.clear();
+    tap.information.clear();
+    return;
+  }
+  const bool first = !sock->last_rx;
+  sock->last_rx = ++tap_serial;
+  if (first) {
+    sock->helper_channel = helper_channel(sock->handle);
+  }
+  // Advance only at known record boundaries. Metadata consumes the remaining bytes.
+  while (!p.empty() && p.size() <= aacp::kMtu) {
+    if (aacp::opcode(p, 0x09) && p.size() >= 11) {
+      p = p.subspan(11);
+      continue;
+    }
+    if (aacp::opcode(p, 0x17) && p.size() >= 12) {
+      const size_t size = 12u + p[10] + (p[11] << 8);
+      if (size > p.size() || !aacp::motion(p.first(size))) {
+        break;
+      }
+      if (tap.request && !tap.send_record(p.data(), size, true)) {
+        tap.detach();
+      }
+      p = p.subspan(size);
+      continue;
+    }
+    const bool battery = aacp::opcode(p, 4);
+    auto copy = battery ? aacp::battery(p) : aacp::information(p);
+    if (battery || !copy.empty()) {
+      auto& cache = battery ? tap.battery : tap.information;
+      cache = std::move(copy);
+      if (tap.fd >= 0 && !tap.send_record(cache.data(), cache.size())) {
+        tap.detach();
+      }
+    }
+    break;
+  }
+  update_motion_l(sock->addr, tap);
+}
+
+static bool watch_tap_l(const Tap& tap, bool rearm) {
+  if (yield_hooks && yield_hooks->watch) {
+    return yield_hooks->watch(tap.fd, tap.id);
+  }
+  int flags = SOCK_THREAD_FD_RD | (rearm ? SOCK_THREAD_ADD_FD_SYNC : 0);
+  return btsock_thread_add_fd(pth, tap.fd, BTSOCK_L2CAP, flags, tap.id);
+}
+
+static void tap_signal_l(int fd, int flags, uint32_t id) {
+  for (auto& [addr, tap] : taps) {
+    if (!id || tap.id != id || tap.fd != fd) {
+      continue;
+    }
+    std::array<uint8_t, aacp::kSubscribeSize> packet;
+    const auto n = (flags & SOCK_THREAD_FD_EXCEPTION)
+                           ? -1
+                           : recv(fd, packet.data(), packet.size(), MSG_TRUNC | MSG_DONTWAIT);
+    if (n <= 0 || static_cast<size_t>(n) > packet.size() ||
+        !aacp::subscribe({packet.data(), static_cast<size_t>(n)}, tap.request) ||
+        !watch_tap_l(tap, true)) {
+      tap.detach();
+    } else {
+      tap.start = tap.request.has_value();
+    }
+    update_motion_l(addr, tap);
+    return;
+  }
+}
+
+static uint32_t next_id_l() {
+  while (true) {
+    uint32_t id = ++last_sock_id;
+    if (id && !retiring_helpers.contains(id) && !btsock_l2cap_find_by_id_l(id) &&
+        std::none_of(taps.begin(), taps.end(),
+                     [id](const auto& entry) { return entry.second.id == id; })) {
+      return id;
+    }
+  }
+}
+
+static BtStatus attach_tap_l(const RawAddress& addr, int* sock_fd) {
+  auto it = taps.find(addr);
+  if (it == taps.end() || it->second.fd >= 0) {
+    return BtifStatus(SOCKET_ERROR);
+  }
+  int fds[2];
+  if (socketpair(AF_LOCAL, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, fds)) {
+    return BtifStatus(SOCKET_ERROR);
+  }
+  auto& tap = it->second;
+  tap.fd = fds[0];
+  tap.id = next_id_l();
+  constexpr int channel = 0x1001;
+  sock_connect_signal_t cs{};
+  cs.size = sizeof(cs);
+  cs.bd_addr = addr;
+  cs.channel = channel;
+  cs.max_rx_packet_size = cs.max_tx_packet_size = aacp::kMtu;
+  cs.socket_id = btif_l2cap_sock_generate_socket_id();
+  if (!tap.send_record(&channel, sizeof(channel)) || !tap.send_record(&cs, sizeof(cs)) ||
+      !tap.send_record(tap.battery.data(), tap.battery.size()) ||
+      !tap.send_record(tap.information.data(), tap.information.size()) ||
+      !watch_tap_l(tap, false)) {
+    tap.detach();
+    close(fds[1]);
+    return BtifStatus(SOCKET_ERROR);
+  }
+  *sock_fd = fds[1];
+  return BtifStatus();
+}
+
 static void btsock_l2cap_free_l(l2cap_socket* sock, btsock_error_code_t error_code) {
   uint8_t* buf;
   l2cap_socket* t = socks;
@@ -268,6 +631,7 @@ static void btsock_l2cap_free_l(l2cap_socket* sock, btsock_error_code_t error_co
     socks = sock->next;
   }
 
+  owner_closed_l(sock);
   shutdown(sock->our_fd, SHUT_RDWR);
   close(sock->our_fd);
   if (sock->app_fd != -1) {
@@ -370,27 +734,10 @@ static l2cap_socket* btsock_l2cap_alloc_l(const char* name, const RawAddress* ad
   if (socks) {
     socks->prev = sock;
   }
-  sock->id = last_sock_id + 1;
+  sock->id = next_id_l();
   sock->tx_bytes = 0;
   sock->rx_bytes = 0;
   socks = sock;
-  /* paranoia cap on: verify no ID duplicates due to overflow and fix as needed
-   */
-  while (1) {
-    l2cap_socket* t;
-    t = socks->next;
-    while (t && t->id != sock->id) {
-      t = t->next;
-    }
-    if (!t && sock->id) { /* non-zero handle is unique -> we're done */
-      break;
-    }
-    /* if we're here, we found a duplicate */
-    if (!++sock->id) { /* no zero IDs allowed */
-      sock->id++;
-    }
-  }
-  last_sock_id = sock->id;
   log::info("Allocated l2cap socket structure socket_id:{}", sock->id);
   return sock;
 
@@ -403,7 +750,6 @@ BtStatus btsock_l2cap_init(int handle, uid_set_t* set) {
   std::unique_lock<std::mutex> lock(state_lock);
   pth = handle;
   socks = nullptr;
-  last_sock_id = 0;
   uid_set = set;
   return BtifStatus();
 }
@@ -414,7 +760,7 @@ BtStatus btsock_l2cap_cleanup() {
   while (socks) {
     btsock_l2cap_free_l(socks, BTSOCK_ERROR_NONE);
   }
-  last_sock_id = 0;
+  retiring_helpers.clear();
   return BtifStatus();
 }
 
@@ -510,6 +856,14 @@ static void on_cl_l2cap_init(tBTA_JV_L2CAP_CL_INIT* p_init, uint32_t id) {
   sock = btsock_l2cap_find_by_id_l(id);
   if (!sock) {
     log::error("Unable to find l2cap socket with socket_id:{}", id);
+    auto retiring = retiring_helpers.find(id);
+    if (retiring != retiring_helpers.end() && !retiring->second.channel.generation) {
+      if (p_init->status == tBTA_JV_STATUS::SUCCESS) {
+        retiring->second.channel = helper_channel(p_init->handle);
+      } else {
+        retiring->second.init_failed = true;
+      }
+    }
     // Closed before it learned its handle: nothing else will close the channel.
     if (p_init->status == tBTA_JV_STATUS::SUCCESS) {
       BTA_JvL2capClose(p_init->handle, id, btsock_l2cap_cbk);
@@ -524,6 +878,9 @@ static void on_cl_l2cap_init(tBTA_JV_L2CAP_CL_INIT* p_init, uint32_t id) {
   }
 
   sock->handle = p_init->handle;
+  if (sock->preemptible) {
+    sock->helper_channel = helper_channel(p_init->handle);
+  }
 }
 
 static void clone_server_socket_to_accepted_socket(tBTA_JV_L2CAP_OPEN* p_open, l2cap_socket* sock,
@@ -575,8 +932,12 @@ static l2cap_socket* prepare_server_socket(l2cap_socket* sock, tBTA_JV_L2CAP_OPE
 static void prepare_client_socket(l2cap_socket* sock, tBTA_JV_L2CAP_OPEN* p_open) {
   sock->addr = p_open->rem_bda;
   sock->tx_mtu = p_open->tx_mtu;
-  sock->local_cid = p_open->local_cid;
-  sock->remote_cid = p_open->remote_cid;
+  if (sock->preemptible) {
+    sock->local_cid = sock->helper_channel.cid;
+  } else {
+    sock->local_cid = p_open->local_cid;
+    sock->remote_cid = p_open->remote_cid;
+  }
   sock->socket_id = btif_l2cap_sock_generate_socket_id();
 }
 
@@ -632,6 +993,9 @@ static void on_srv_l2cap_psm_connect_l(tBTA_JV_L2CAP_OPEN* p_open, l2cap_socket*
 static void on_cl_l2cap_psm_connect_l(tBTA_JV_L2CAP_OPEN* p_open, l2cap_socket* sock) {
   prepare_client_socket(sock, p_open);
   notify_app_connected(sock, p_open->tx_mtu);
+  if (regular(sock)) {
+    taps.try_emplace(sock->addr);
+  }
 
   // start monitoring the socketpair to get call back when app writing data
   btsock_thread_add_fd(pth, sock->our_fd, BTSOCK_L2CAP, SOCK_THREAD_FD_RD, sock->id);
@@ -728,6 +1092,9 @@ static void on_l2cap_outgoing_congest(tBTA_JV_L2CAP_CONG* p, uint32_t id) {
   sock->outgoing_congest = p->cong ? 1 : 0;
 
   if (!sock->outgoing_congest) {
+    if (regular(sock)) {
+      update_motion_l(sock->addr, taps.at(sock->addr));
+    }
     log::verbose("Monitoring l2cap socket for outgoing data socket_id:{}", sock->id);
     btsock_thread_add_fd(pth, sock->our_fd, BTSOCK_L2CAP, SOCK_THREAD_FD_RD, sock->id);
   }
@@ -747,6 +1114,16 @@ static void on_l2cap_write_done(const tBTA_JV_L2CAP_WRITE& l2c_write, uint32_t i
                  id);
       btsock_l2cap_free_l(sock, BTSOCK_ERROR_WRITE_SIGNALED_FAILURE);
       return;
+    }
+  }
+
+  if (regular(sock) && sock->owner_stopping && sock->stop_req == l2c_write.req_id) {
+    sock->owner_stopping = false;
+    if (l2c_write.status == tBTA_JV_STATUS::SUCCESS) {
+      sock->owner_motion = false;
+      auto& tap = taps.at(sock->addr);
+      tap.start = tap.request.has_value();
+      update_motion_l(sock->addr, tap);
     }
   }
 
@@ -776,12 +1153,17 @@ static void on_l2cap_data_ind(tBTA_JV* /* evt */, uint32_t id) {
 
   app_uid = sock->app_uid;
 
-  uint32_t count;
-
-  if (BTA_JvL2capReady(sock->handle, &count) == tBTA_JV_STATUS::SUCCESS) {
-    std::vector<uint8_t> buffer(count);
-    if (BTA_JvL2capRead(sock->handle, sock->id, buffer.data(), count) == tBTA_JV_STATUS::SUCCESS) {
+  uint32_t count = 0;
+  const bool test_read = yield_hooks && yield_hooks->read;
+  if (test_read || BTA_JvL2capReady(sock->handle, &count) == tBTA_JV_STATUS::SUCCESS) {
+    auto buffer = test_read ? yield_hooks->read() : std::vector<uint8_t>(count);
+    count = buffer.size();
+    if (test_read || BTA_JvL2capRead(sock->handle, sock->id, buffer.data(), count) ==
+                             tBTA_JV_STATUS::SUCCESS) {
       if (packet_put_tail_l(sock, buffer.data(), count)) {
+        if (count <= UINT16_MAX) {
+          owner_received_l(sock, buffer);
+        }
         bytes_read = count;
         btsock_thread_add_fd(pth, sock->our_fd, BTSOCK_L2CAP, SOCK_THREAD_FD_WR, sock->id);
       } else {  // connection must be dropped
@@ -953,6 +1335,138 @@ static bool btsock_l2cap_get_offload_mtu(uint16_t* rx_mtu, uint16_t app_max_rx_p
   return true;
 }
 
+static void connect_client_l(l2cap_socket* sock) {
+  if (yield_hooks) {
+    yield_hooks->connect(sock->id);
+    return;
+  }
+  tBTA_JV_CONN_TYPE connection_type =
+          sock->is_le_coc ? tBTA_JV_CONN_TYPE::L2CAP_LE : tBTA_JV_CONN_TYPE::L2CAP;
+
+  /* Setup ETM settings: mtu will be set below */
+  std::unique_ptr<tL2CAP_CFG_INFO> cfg = std::make_unique<tL2CAP_CFG_INFO>(
+          tL2CAP_CFG_INFO{.fcr_present = true, .fcr = kDefaultErtmOptions});
+  /* For hardware offload data path, host stack sets the initial credits to 0. The offload stack
+   * should send initial credits to peer device through L2CAP signaling command when the data path
+   * is switched successfully. */
+  if (sock->data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
+    cfg->init_credit_present = true;
+    cfg->init_credit = 0;
+  }
+
+  std::unique_ptr<tL2CAP_ERTM_INFO> ertm_info;
+  if (!sock->is_le_coc) {
+    ertm_info.reset(new tL2CAP_ERTM_INFO(get_l2cap_ertm_info()));
+  }
+
+  BTA_JvL2capConnect(connection_type, sock->security, std::move(ertm_info), sock->channel,
+                     sock->rx_mtu, std::move(cfg), sock->addr, btsock_l2cap_cbk, sock->id);
+}
+
+static YieldClock::time_point yield_now() {
+  return yield_hooks ? yield_hooks->now() : YieldClock::now();
+}
+
+static void finish_yield(uint32_t helper_id);
+
+static bool schedule_yield_check(uint32_t helper_id) {
+  constexpr auto interval = std::chrono::milliseconds(20);
+  auto task = base::BindOnce(finish_yield, helper_id);
+  if (yield_hooks) {
+    return yield_hooks->post(std::move(task), interval);
+  }
+  return do_in_main_thread_delayed(std::move(task), interval) == BtifStatus();
+}
+
+static void finish_yield(uint32_t helper_id) {
+  std::lock_guard lock(state_lock);
+  auto it = retiring_helpers.find(helper_id);
+  if (it == retiring_helpers.end()) {
+    return;
+  }
+  const auto& helper = it->second;
+  const auto& channel = helper.channel;
+  // A missing INIT or an unidentifiable channel must not start a competing connection.
+  const bool expired = yield_now() >= helper.deadline;
+  const bool released =
+          helper.init_failed ||
+          (channel.generation && channel_generation(channel.cid) != channel.generation);
+  if (!expired && !released && schedule_yield_check(helper_id)) {
+    return;
+  }
+  retiring_helpers.erase(it);
+
+  // Allocation prepends to socks. Start at the tail to preserve request order.
+  auto* oldest = socks;
+  while (oldest && oldest->next) {
+    oldest = oldest->next;
+  }
+  for (auto* sock = oldest; sock;) {
+    auto* next = sock->prev;
+    if (sock->waiting_for == helper_id) {
+      pollfd fd{.fd = sock->our_fd, .events = POLLRDHUP, .revents = 0};
+      if (expired || !released || poll(&fd, 1, 0) != 0) {
+        btsock_l2cap_free_l(sock, BTSOCK_ERROR_CONNECTION_FAILURE);
+      } else {
+        sock->waiting_for = 0;
+        connect_client_l(sock);
+      }
+    }
+    sock = next;
+  }
+}
+
+enum class AacpResult { Ready, Busy, Failed };
+
+static AacpResult prepare_aacp_client_l(l2cap_socket* sock) {
+  for (const auto& [id, helper] : retiring_helpers) {
+    if (helper.addr == sock->addr) {
+      if (sock->preemptible) {
+        return AacpResult::Busy;
+      }
+      sock->waiting_for = id;
+      return AacpResult::Ready;
+    }
+  }
+  for (auto* peer = socks; peer; peer = peer->next) {
+    if (peer == sock || !peer->aacp_client || peer->addr != sock->addr) {
+      continue;
+    }
+    if (sock->preemptible) {
+      return AacpResult::Busy;
+    }
+    if (!peer->preemptible) {
+      continue;
+    }
+    if (!schedule_yield_check(peer->id)) {
+      return AacpResult::Failed;
+    }
+    sock->waiting_for = peer->id;
+    retiring_helpers.emplace(peer->id,
+                             RetiringHelper{peer->addr, peer->helper_channel,
+                                            yield_now() + std::chrono::seconds(3), false});
+    btsock_l2cap_free_l(peer, BTSOCK_ERROR_NONE);
+    break;
+  }
+  return AacpResult::Ready;
+}
+
+// The existing BluetoothSocket failure frame: zero channel, then one private reason byte.
+// Only the trusted client receives this local refusal. Never enqueue a JV connection.
+static BtStatus refuse_helper_l(l2cap_socket* sock, int* sock_fd) {
+  constexpr int channel = 0;
+  constexpr uint8_t busy = 0x7e;
+  constexpr int flags = MSG_DONTWAIT | MSG_NOSIGNAL;
+  const bool sent = send(sock->our_fd, &channel, sizeof(channel), flags) == sizeof(channel) &&
+                    send(sock->our_fd, &busy, sizeof(busy), flags) == sizeof(busy);
+  if (sent) {
+    *sock_fd = sock->app_fd;
+    sock->app_fd = -1;
+  }
+  btsock_l2cap_free_l(sock, BTSOCK_ERROR_CONNECTION_FAILURE);
+  return sent ? BtifStatus() : BtifStatus(SOCKET_ERROR);
+}
+
 static BtStatus btsock_l2cap_listen_or_connect(const char* name, const RawAddress* addr,
                                                int channel, int* sock_fd, int flags, char listen,
                                                int app_uid, btsock_data_path_t data_path,
@@ -963,6 +1477,18 @@ static BtStatus btsock_l2cap_listen_or_connect(const char* name, const RawAddres
   }
 
   bool is_le_coc = (flags & BTSOCK_FLAG_LE_COC) != 0;
+  if (flags & BTSOCK_FLAG_L2CAP_TAP) {
+    constexpr int secure = BTSOCK_FLAG_ENCRYPT | BTSOCK_FLAG_AUTH;
+    if (!sock_fd || !addr || *addr == RawAddress::kEmpty || listen || channel != 0x1001 ||
+        flags != (secure | BTSOCK_FLAG_L2CAP_TAP) || data_path != BTSOCK_DATA_PATH_NO_OFFLOAD) {
+      return BtifStatus(PARM_INVALID);
+    }
+    std::lock_guard lock(state_lock);
+    return pth == -1 ? BtifStatus(NOT_READY) : attach_tap_l(*addr, sock_fd);
+  }
+  if (channel > UINT16_MAX || (listen ? channel < -2 : channel <= 0)) {
+    return BtifStatus(PARM_INVALID);
+  }
 
   if (is_le_coc) {
     if (listen) {
@@ -986,6 +1512,9 @@ static BtStatus btsock_l2cap_listen_or_connect(const char* name, const RawAddres
   // TODO: This is kind of bad to lock here, but it is needed for the current
   // design.
   std::unique_lock<std::mutex> lock(state_lock);
+  if (pth == -1) {
+    return BtifStatus(NOT_READY);
+  }
   l2cap_socket* sock = btsock_l2cap_alloc_l(name, addr, listen, flags);
   if (!sock) {
     return BtifStatus(NOMEM);
@@ -1027,27 +1556,21 @@ static BtStatus btsock_l2cap_listen_or_connect(const char* name, const RawAddres
     // start monitoring the socketpair to get call back when app is accepting on server socket
     btsock_thread_add_fd(pth, sock->our_fd, BTSOCK_L2CAP, SOCK_THREAD_FD_RD, sock->id);
   } else {
-    tBTA_JV_CONN_TYPE connection_type =
-            sock->is_le_coc ? tBTA_JV_CONN_TYPE::L2CAP_LE : tBTA_JV_CONN_TYPE::L2CAP;
-
-    /* Setup ETM settings: mtu will be set below */
-    std::unique_ptr<tL2CAP_CFG_INFO> cfg = std::make_unique<tL2CAP_CFG_INFO>(
-            tL2CAP_CFG_INFO{.fcr_present = true, .fcr = kDefaultErtmOptions});
-    /* For hardware offload data path, host stack sets the initial credits to 0. The offload stack
-     * should send initial credits to peer device through L2CAP signaling command when the data path
-     * is switched successfully. */
-    if (sock->data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
-      cfg->init_credit_present = true;
-      cfg->init_credit = 0;
+    sock->aacp_client = !is_le_coc && channel == 0x1001 && data_path == BTSOCK_DATA_PATH_NO_OFFLOAD;
+    if (sock->aacp_client) {
+      sock->preemptible = (flags & BTSOCK_FLAG_L2CAP_PREEMPTIBLE) != 0;
+      const auto result = prepare_aacp_client_l(sock);
+      if (result == AacpResult::Busy) {
+        return refuse_helper_l(sock, sock_fd);
+      }
+      if (result == AacpResult::Failed) {
+        btsock_l2cap_free_l(sock, BTSOCK_ERROR_CONNECTION_FAILURE);
+        return BtifStatus(SOCKET_ERROR);
+      }
     }
-
-    std::unique_ptr<tL2CAP_ERTM_INFO> ertm_info;
-    if (!sock->is_le_coc) {
-      ertm_info.reset(new tL2CAP_ERTM_INFO(get_l2cap_ertm_info()));
+    if (!sock->waiting_for) {
+      connect_client_l(sock);
     }
-
-    BTA_JvL2capConnect(connection_type, sock->security, std::move(ertm_info), channel, sock->rx_mtu,
-                       std::move(cfg), sock->addr, btsock_l2cap_cbk, sock->id);
   }
 
   *sock_fd = sock->app_fd;
@@ -1157,6 +1680,15 @@ static bool btsock_l2cap_read_signaled_on_connected_socket(int fd, int flags, ui
       length. */
     buffer->len = count;
 
+    if (count > 0 && count <= size) {
+      owner_sent_l(sock, {get_l2cap_sdu_start_ptr(buffer), static_cast<size_t>(count)},
+                   PTR_TO_UINT(buffer));
+    }
+    if (yield_hooks && yield_hooks->owner_write) {
+      yield_hooks->owner_write(PTR_TO_UINT(buffer), {get_l2cap_sdu_start_ptr(buffer), buffer->len});
+      osi_free(buffer);
+      return true;
+    }
     // will take care of freeing buffer
     BTA_JvL2capWrite(sock->handle, PTR_TO_UINT(buffer), buffer, user_id);
   }
@@ -1195,6 +1727,7 @@ void btsock_l2cap_signaled(int fd, int flags, uint32_t user_id) {
   std::unique_lock<std::mutex> lock(state_lock);
   l2cap_socket* sock = btsock_l2cap_find_by_id_l(user_id);
   if (!sock) {
+    tap_signal_l(fd, flags, user_id);
     return;
   }
   if (fd != sock->our_fd) {
@@ -1375,5 +1908,21 @@ static void on_srv_l2cap_psm_connect_offload_l(tBTA_JV_L2CAP_OPEN* p_open, l2cap
 }
 
 namespace bluetooth::testing {
+void set_l2cap_yield_hooks_for_test(L2capYieldHooks* hooks) {
+  std::lock_guard lock(state_lock);
+  yield_hooks = hooks;
+}
+
+int l2cap_fd_for_test(uint32_t id) {
+  std::lock_guard lock(state_lock);
+  auto* sock = btsock_l2cap_find_by_id_l(id);
+  return sock ? sock->our_fd : -1;
+}
+
+void reset_l2cap_socket_ids_for_test() {
+  std::lock_guard lock(state_lock);
+  last_sock_id = 0;
+}
+
 tBTA_JV_L2CAP_CBACK* const btsock_l2cap_cbk_for_test = btsock_l2cap_cbk;
 }  // namespace bluetooth::testing

@@ -969,6 +969,9 @@ public:
    ******************************************************************************/
   virtual bool L2CA_GetAclHandle(uint16_t lcid, uint16_t* acl_handle) = 0;
 
+  // Main thread only. Zero if unallocated, otherwise stable through disconnect.
+  virtual uint64_t L2CA_GetChannelGeneration(uint16_t lcid) = 0;
+
   /*******************************************************************************
    **
    ** Function         L2CA_GetLocalMtu

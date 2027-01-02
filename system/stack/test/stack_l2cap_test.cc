@@ -241,6 +241,24 @@ TEST_F(StackL2capTest, L2CA_Register_OutgoingOnlyKeepsRegisteredPsm) {
   EXPECT_EQ(l2cu_find_rcb_by_psm(BT_PSM_ATT)->api.pL2CA_ConnectInd_Cb, owner_connect_ind);
 }
 
+TEST_F(StackL2capTest, ChannelGenerationSurvivesDisconnectUntilCidIsReleased) {
+  auto* ccb = l2cu_allocate_ccb(nullptr, 0);
+  ASSERT_NE(ccb, nullptr);
+  const auto cid = ccb->local_cid;
+  const auto generation = L2CA_GetChannelGeneration(cid);
+  ASSERT_NE(generation, 0u);
+  ccb->chnl_state = CST_W4_L2CAP_DISCONNECT_RSP;
+  EXPECT_EQ(L2CA_GetChannelGeneration(cid), generation);
+  l2cu_release_ccb(ccb);
+  EXPECT_EQ(L2CA_GetChannelGeneration(cid), 0u);
+
+  auto* replacement = l2cu_allocate_ccb(nullptr, cid);
+  ASSERT_EQ(replacement, ccb);
+  EXPECT_NE(L2CA_GetChannelGeneration(cid), generation);
+  EXPECT_NE(L2CA_GetChannelGeneration(cid), 0u);
+  l2cu_release_ccb(replacement);
+}
+
 TEST_F(StackL2capTest, LateDisconnectKeepsReusedVirtualPsmSecurity) {
   ASSERT_EQ(RegisterAttServer(), BT_PSM_ATT);
   const uint16_t vpsm = RegisterClient(BT_PSM_ATT);
@@ -687,6 +705,7 @@ TEST_F(StackL2capTest, test_for_max_incoming_sdp_connections) {
     // No free of p_buf here because ownership is passed to the L2CAP stack,
     // and the mock for the send function is set up to free it.
   }
+  CleanupLcbAndCcbs(p_sdp_lcb);
 }
 
 TEST_F(StackL2capTest, TriggerL2capUtilsUbsanCrash) {

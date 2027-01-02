@@ -31,6 +31,9 @@ __BEGIN_DECLS
 #define BTSOCK_FLAG_AUTH_MITM (1 << 3)
 #define BTSOCK_FLAG_AUTH_16_DIGIT (1 << 4)
 #define BTSOCK_FLAG_LE_COC (1 << 5)
+// Internal software socket client policy, assigned by the socket service.
+#define BTSOCK_FLAG_L2CAP_TAP (1 << 27)  // Local Classic AACP subscription, never a transport
+#define BTSOCK_FLAG_L2CAP_PREEMPTIBLE (1 << 28)
 
 typedef enum {
   BTSOCK_RFCOMM = 1,

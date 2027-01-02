@@ -1025,6 +1025,11 @@ bool L2CA_GetRemoteChannelId(uint16_t lcid, uint16_t* rcid) {
   return true;
 }
 
+uint64_t L2CA_GetChannelGeneration(uint16_t lcid) {
+  const auto* ccb = l2cu_find_ccb_by_cid(nullptr, lcid);
+  return ccb ? ccb->generation : 0;
+}
+
 /*******************************************************************************
  *
  * Function         L2CA_SetIdleTimeoutByBdAddr

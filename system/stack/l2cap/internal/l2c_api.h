@@ -703,6 +703,7 @@ void L2CA_SetMediaStreamChannel(uint16_t local_media_cid, bool status);
 **
 ******************************************************************************/
 [[nodiscard]] bool L2CA_GetAclHandle(uint16_t lcid, uint16_t* acl_handle);
+[[nodiscard]] uint64_t L2CA_GetChannelGeneration(uint16_t lcid);
 
 /*******************************************************************************
  **

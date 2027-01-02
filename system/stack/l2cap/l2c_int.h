@@ -280,6 +280,7 @@ struct tL2C_CCB {
   tL2C_CCB* p_prev_ccb;              /* Previous CCB in the chain */
   tL2C_LCB* p_lcb;                   /* Link this CCB is assigned to */
 
+  uint64_t generation;  // The pool reuses both the CCB and its local CID.
   uint16_t local_cid;  /* Local CID */
   uint16_t remote_cid; /* Remote CID */
 

@@ -1398,6 +1398,9 @@ tL2C_CCB* l2cu_allocate_ccb(tL2C_LCB* p_lcb, uint16_t cid, bool is_eatt) {
 
   p_ccb->in_use = true;
 
+  static uint64_t next_generation = 0;
+  p_ccb->generation = ++next_generation;
+
   /* Get a CID for the connection */
   p_ccb->local_cid = L2CAP_BASE_APPL_CID + (uint16_t)(p_ccb - l2cb.ccb_pool);
 

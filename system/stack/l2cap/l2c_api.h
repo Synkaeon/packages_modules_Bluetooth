@@ -140,6 +140,7 @@ public:
                                          bool is_local_cid) override;
 
   [[nodiscard]] bool L2CA_GetAclHandle(uint16_t lcid, uint16_t* acl_handle) override;
+  [[nodiscard]] uint64_t L2CA_GetChannelGeneration(uint16_t lcid) override;
 
   [[nodiscard]] bool L2CA_GetLocalMtu(uint16_t lcid, uint16_t* local_mtu) override;
 };

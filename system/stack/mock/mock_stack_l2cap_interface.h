@@ -114,6 +114,7 @@ public:
 
   MOCK_METHOD(void, L2CA_Consolidate, (const RawAddress& identity_addr, const RawAddress& rpa));
   MOCK_METHOD(bool, L2CA_GetAclHandle, (uint16_t lcid, uint16_t* acl_handle));
+  MOCK_METHOD(uint64_t, L2CA_GetChannelGeneration, (uint16_t lcid));
   MOCK_METHOD(bool, L2CA_GetLocalMtu, (uint16_t lcid, uint16_t* local_mtu));
 
   // Disconnect methods an active connection for both BR/EDR and BLE
