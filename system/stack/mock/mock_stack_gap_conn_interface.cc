@@ -20,13 +20,10 @@
 #include "test/common/mock_functions.h"
 
 namespace {
-::testing::NiceMock<bluetooth::testing::stack::gap_conn::Mock> mock_gap_conn_interface;
-bluetooth::testing::stack::gap_conn::Interface* interface_ = &mock_gap_conn_interface;
+bluetooth::testing::stack::gap_conn::Interface* interface_ = nullptr;
 }  // namespace
 
-void bluetooth::testing::stack::gap_conn::reset_interface() {
-  interface_ = &mock_gap_conn_interface;
-}
+void bluetooth::testing::stack::gap_conn::reset_interface() { interface_ = nullptr; }
 
 void bluetooth::testing::stack::gap_conn::set_interface(
         bluetooth::testing::stack::gap_conn::Interface* interface) {
@@ -39,22 +36,24 @@ uint16_t GAP_ConnOpen(const char* p_serv_name, bool is_server, const RawAddress*
                       tBT_TRANSPORT transport) {
   inc_func_call_count(__func__);
 
-  return interface_->GAP_ConnOpen(p_serv_name, is_server, p_rem_bda, psm, le_mps, cfg, ertm_info,
-                                  security, p_cb, transport);
+  return bluetooth::testing::stack::gap_conn::get_interface().GAP_ConnOpen(
+          p_serv_name, is_server, p_rem_bda, psm, le_mps, cfg, ertm_info, security, p_cb,
+          transport);
 }
 
 const RawAddress* GAP_ConnGetRemoteAddr(uint16_t gap_handle) {
   inc_func_call_count(__func__);
 
-  return interface_->GAP_ConnGetRemoteAddr(gap_handle);
+  return bluetooth::testing::stack::gap_conn::get_interface().GAP_ConnGetRemoteAddr(gap_handle);
 }
 int GAP_GetRxQueueCnt(uint16_t handle, uint32_t* p_rx_queue_count) {
   inc_func_call_count(__func__);
-  return interface_->GAP_GetRxQueueCnt(handle, p_rx_queue_count);
+  return bluetooth::testing::stack::gap_conn::get_interface().GAP_GetRxQueueCnt(handle,
+                                                                                p_rx_queue_count);
 }
 uint16_t GAP_ConnClose(uint16_t gap_handle) {
   inc_func_call_count(__func__);
-  return interface_->GAP_ConnClose(gap_handle);
+  return bluetooth::testing::stack::gap_conn::get_interface().GAP_ConnClose(gap_handle);
 }
 uint16_t GAP_ConnGetL2CAPCid(uint16_t /* gap_handle */) {
   inc_func_call_count(__func__);
@@ -66,7 +65,8 @@ uint16_t GAP_ConnGetRemMtuSize(uint16_t /* gap_handle */) {
 }
 uint16_t GAP_ConnReadData(uint16_t gap_handle, uint8_t* p_data, uint16_t max_len, uint16_t* p_len) {
   inc_func_call_count(__func__);
-  return interface_->GAP_ConnReadData(gap_handle, p_data, max_len, p_len);
+  return bluetooth::testing::stack::gap_conn::get_interface().GAP_ConnReadData(gap_handle, p_data,
+                                                                               max_len, p_len);
 }
 uint16_t GAP_ConnWriteData(uint16_t /* gap_handle */, BT_HDR* /* msg */) {
   inc_func_call_count(__func__);
@@ -88,5 +88,10 @@ void GAP_Init(void) { inc_func_call_count(__func__); }
 
 bluetooth::testing::stack::gap_conn::Interface&
 bluetooth::testing::stack::gap_conn::get_interface() {
-  return *interface_;
+  if (interface_ != nullptr) {
+    return *interface_;
+  }
+  // Construct the fallback after the Google Mock registry so it is destroyed first.
+  static ::testing::NiceMock<bluetooth::testing::stack::gap_conn::Mock> default_interface;
+  return default_interface;
 }

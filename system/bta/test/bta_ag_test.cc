@@ -606,27 +606,36 @@ TEST_F(BtaAgAtParseTest, other_partial_commands_wait_for_the_rest) {
               ElementsAre("+IPHONEACCEV=1,1,5", "+TEST=2", "+IPHONEACCEV=1,1,101"));
 }
 
-class BtaAgCmdAtHfpCbackTest : public BtaAgTest {
+class BtaAgEventTest : public BtaAgTest {
 protected:
   void SetUp() override {
     BtaAgTest::SetUp();
     p_scb = &bta_ag_cb.scb[0];
+    *p_scb = {};
     p_scb->in_use = true;
     p_scb->app_id = 0;
     p_scb->peer_addr = addr;
     p_scb->conn_service = BTA_AG_HFP;
-    bta_ag_cb.p_cback = [](tBTA_AG_EVT event, tBTA_AG* p_data) { event_cb.Call(event, p_data); };
+    // The C callback has no context argument. Keep the mock on this fixture.
+    active_cb = &event_cb;
+    bta_ag_cb.p_cback = [](tBTA_AG_EVT event, tBTA_AG* p_data) { active_cb->Call(event, p_data); };
   }
 
   void TearDown() override {
     p_scb->in_use = false;
     BtaAgTest::TearDown();
-    ::testing::Mock::VerifyAndClearExpectations(&event_cb);
+    bta_ag_cb.p_cback = nullptr;
+    active_cb = nullptr;
   }
 
   tBTA_AG_SCB* p_scb;
-  inline static MockFunction<void(tBTA_AG_EVT, tBTA_AG*)> event_cb;
+  MockFunction<tBTA_AG_CBACK> event_cb;
+
+private:
+  inline static MockFunction<tBTA_AG_CBACK>* active_cb = nullptr;
 };
+
+class BtaAgCmdAtHfpCbackTest : public BtaAgEventTest {};
 
 TEST_F(BtaAgCmdAtHfpCbackTest, bta_ag_a_evt) {
   char p_arg[] = "";
@@ -1354,28 +1363,7 @@ TEST_F(BtaAgCmdAtHfpCbackTest, bta_ag_qcs_evt_mismatch) {
   alarm_free(p_scb->codec_negotiation_timer);
 }
 
-class BtaAgCmdResultTest : public BtaAgTest {
-protected:
-  void SetUp() override {
-    BtaAgTest::SetUp();
-    p_scb = &bta_ag_cb.scb[0];
-    *p_scb = {};
-    p_scb->in_use = true;
-    p_scb->app_id = 0;
-    p_scb->peer_addr = addr;
-    p_scb->conn_service = BTA_AG_HFP;
-    bta_ag_cb.p_cback = [](tBTA_AG_EVT event, tBTA_AG* p_data) { event_cb.Call(event, p_data); };
-  }
-
-  void TearDown() override {
-    p_scb->in_use = false;
-    BtaAgTest::TearDown();
-    ::testing::Mock::VerifyAndClearExpectations(&event_cb);
-  }
-
-  tBTA_AG_SCB* p_scb;
-  inline static MockFunction<void(tBTA_AG_EVT, tBTA_AG*)> event_cb;
-};
+class BtaAgCmdResultTest : public BtaAgEventTest {};
 
 TEST_F(BtaAgCmdResultTest, bta_ag_spk_res) {
   const tBTA_AG_DATA data = {.api_result = {.result = BTA_AG_SPK_RES, .data = {.num = 10}}};
@@ -1660,29 +1648,18 @@ TEST_F(BtaAgCmdResultTest, bta_ag_bind_res) {
   ASSERT_TRUE(p_scb->local_hf_indicators[0].is_enable);
 }
 
-class BtaAgCmdHspResultTest : public BtaAgTest {
+class BtaAgCmdHspResultTest : public BtaAgEventTest {
 protected:
   void SetUp() override {
-    BtaAgTest::SetUp();
-    p_scb = &bta_ag_cb.scb[0];
-    *p_scb = {};
-    p_scb->in_use = true;
-    p_scb->app_id = 0;
-    p_scb->peer_addr = addr;
+    BtaAgEventTest::SetUp();
     p_scb->conn_service = BTA_AG_HSP;
-    bta_ag_cb.p_cback = [](tBTA_AG_EVT event, tBTA_AG* p_data) { event_cb.Call(event, p_data); };
     p_scb->ring_timer = alarm_new("bta_ag.scb_ring_timer");
   }
 
   void TearDown() override {
     alarm_free(p_scb->ring_timer);
-    p_scb->in_use = false;
-    BtaAgTest::TearDown();
-    ::testing::Mock::VerifyAndClearExpectations(&event_cb);
+    BtaAgEventTest::TearDown();
   }
-
-  tBTA_AG_SCB* p_scb;
-  inline static MockFunction<void(tBTA_AG_EVT, tBTA_AG*)> event_cb;
 };
 
 TEST_F(BtaAgCmdHspResultTest, bta_ag_spk_res) {

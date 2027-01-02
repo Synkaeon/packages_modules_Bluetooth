@@ -19,13 +19,19 @@
 using ::testing::StrictMock;
 
 namespace {
-StrictMock<bluetooth::testing::stack::rnr::Mock> default_interface;
-bluetooth::stack::rnr::Interface* interface_ = &default_interface;
+bluetooth::stack::rnr::Interface* interface_ = nullptr;
 }  // namespace
 
-void bluetooth::testing::stack::rnr::reset_interface() { interface_ = &default_interface; }
+void bluetooth::testing::stack::rnr::reset_interface() { interface_ = nullptr; }
 void bluetooth::testing::stack::rnr::set_interface(bluetooth::stack::rnr::Interface* interface) {
   interface_ = interface;
 }
 
-bluetooth::stack::rnr::Interface& get_stack_rnr_interface() { return *interface_; }
+bluetooth::stack::rnr::Interface& get_stack_rnr_interface() {
+  if (interface_ != nullptr) {
+    return *interface_;
+  }
+  // Construct the fallback after the Google Mock registry so it is destroyed first.
+  static StrictMock<bluetooth::testing::stack::rnr::Mock> default_interface;
+  return default_interface;
+}
