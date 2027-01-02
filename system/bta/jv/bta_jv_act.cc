@@ -1223,7 +1223,12 @@ void bta_jv_l2cap_connect(tBTA_JV_CONN_TYPE type, tBTA_SEC sec_mask, uint16_t re
  * Description  Closes an L2CAP client connection
  *
  *******************************************************************************/
-void bta_jv_l2cap_close(uint32_t handle, BtaJvL2capCb* p_cb) {
+void bta_jv_l2cap_close(uint32_t handle, BtaJvL2capCb* p_cb, uint32_t socket_id,
+                        tBTA_JV_L2CAP_CBACK* owner) {
+  if (owner && (p_cb->p_cback != owner || p_cb->l2cap_socket_id != socket_id)) {
+    return;
+  }
+
   tBTA_JV_L2CAP_CLOSE evt_data;
   tBTA_JV_L2CAP_CBACK* p_cback = p_cb->p_cback;
   uint32_t l2cap_socket_id = p_cb->l2cap_socket_id;

@@ -266,7 +266,19 @@ tBTA_JV_STATUS BTA_JvL2capClose(uint32_t handle) {
     return tBTA_JV_STATUS::FAILURE;
   }
 
-  do_in_main_thread(BindOnce(&bta_jv_l2cap_close, handle, &bta_jv_cb.l2c_cb[handle]));
+  do_in_main_thread(BindOnce(&bta_jv_l2cap_close, handle, &bta_jv_cb.l2c_cb[handle], 0u,
+                             static_cast<tBTA_JV_L2CAP_CBACK*>(nullptr)));
+  return tBTA_JV_STATUS::SUCCESS;
+}
+
+tBTA_JV_STATUS BTA_JvL2capClose(uint32_t handle, uint32_t socket_id,
+                                tBTA_JV_L2CAP_CBACK* owner) {
+  if (handle >= BTA_JV_MAX_L2C_CONN || !owner) {
+    return tBTA_JV_STATUS::FAILURE;
+  }
+
+  do_in_main_thread(BindOnce(&bta_jv_l2cap_close, handle, &bta_jv_cb.l2c_cb[handle], socket_id,
+                             owner));
   return tBTA_JV_STATUS::SUCCESS;
 }
 

@@ -161,7 +161,8 @@ void bta_jv_l2cap_connect(tBTA_JV_CONN_TYPE type, tBTA_SEC sec_mask, uint16_t re
                           std::unique_ptr<tL2CAP_CFG_INFO> cfg,
                           std::unique_ptr<tL2CAP_ERTM_INFO> ertm_info, tBTA_JV_L2CAP_CBACK* p_cback,
                           uint32_t l2cap_socket_id);
-void bta_jv_l2cap_close(uint32_t handle, BtaJvL2capCb* p_cb);
+void bta_jv_l2cap_close(uint32_t handle, BtaJvL2capCb* p_cb, uint32_t socket_id,
+                        tBTA_JV_L2CAP_CBACK* owner);
 void bta_jv_l2cap_start_server(tBTA_JV_CONN_TYPE type, tBTA_SEC sec_mask, uint16_t local_psm,
                                uint16_t rx_mtu, std::unique_ptr<tL2CAP_CFG_INFO> cfg_param,
                                std::unique_ptr<tL2CAP_ERTM_INFO> ertm_info,

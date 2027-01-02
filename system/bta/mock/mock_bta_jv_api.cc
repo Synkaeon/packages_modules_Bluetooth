@@ -47,6 +47,11 @@ tBTA_JV_STATUS BTA_JvFreeChannel(uint16_t /* channel */, tBTA_JV_CONN_TYPE /* co
   inc_func_call_count(__func__);
   return tBTA_JV_STATUS::SUCCESS;
 }
+tBTA_JV_STATUS BTA_JvL2capClose(uint32_t /* handle */, uint32_t /* socket_id */,
+                                tBTA_JV_L2CAP_CBACK* /* owner */) {
+  inc_func_call_count(__func__);
+  return tBTA_JV_STATUS::SUCCESS;
+}
 tBTA_JV_STATUS BTA_JvL2capClose(uint32_t /* handle */) {
   inc_func_call_count(__func__);
   return tBTA_JV_STATUS::SUCCESS;

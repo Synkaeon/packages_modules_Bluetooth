@@ -613,6 +613,9 @@ void BTA_JvL2capConnect(tBTA_JV_CONN_TYPE conn_type, tBTA_SEC sec_mask,
  *
  ******************************************************************************/
 tBTA_JV_STATUS BTA_JvL2capClose(uint32_t handle);
+// Close only if the handle still belongs to this socket when the request runs.
+tBTA_JV_STATUS BTA_JvL2capClose(uint32_t handle, uint32_t socket_id,
+                                tBTA_JV_L2CAP_CBACK* owner);
 
 /*******************************************************************************
  *

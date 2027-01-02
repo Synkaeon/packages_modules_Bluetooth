@@ -157,6 +157,8 @@ cc_library_static {
 
 cc_test {
     name: "net_test_btif",
+    // Intercept GAP_ConnClose(uint16_t) while linking the real stack.
+    ldflags: ["-Wl,--wrap=_Z13GAP_ConnCloset"],
     defaults: [
         "fluoride_defaults",
         "latest_android_hardware_audio_common_ndk_static",

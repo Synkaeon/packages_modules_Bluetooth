@@ -284,7 +284,7 @@ static void btsock_l2cap_free_l(l2cap_socket* sock, btsock_error_code_t error_co
   if (sock->is_le_coc) {
     // Only call if we are non server connections
     if (sock->handle >= 0 && (!sock->server)) {
-      BTA_JvL2capClose(sock->handle);
+      BTA_JvL2capClose(sock->handle, sock->id, btsock_l2cap_cbk);
     }
     if ((sock->channel >= 0) && (sock->server)) {
       BTA_JvFreeChannel(sock->channel, tBTA_JV_CONN_TYPE::L2CAP_LE);
@@ -294,7 +294,7 @@ static void btsock_l2cap_free_l(l2cap_socket* sock, btsock_error_code_t error_co
   } else {
     // Only call if we are non server connections
     if ((sock->handle >= 0) && (!sock->server)) {
-      BTA_JvL2capClose(sock->handle);
+      BTA_JvL2capClose(sock->handle, sock->id, btsock_l2cap_cbk);
     }
     if ((sock->channel >= 0) && (sock->server)) {
       BTA_JvFreeChannel(sock->channel, tBTA_JV_CONN_TYPE::L2CAP);
@@ -343,7 +343,7 @@ static l2cap_socket* btsock_l2cap_alloc_l(const char* name, const RawAddress* ad
   sock->security = security;
   sock->server = is_server;
   sock->connected = false;
-  sock->handle = 0;
+  sock->handle = -1;  // 0 is a valid handle, and may be another socket's
   sock->server_psm_sent = false;
   sock->app_uid = -1;
   sock->socket_id = 0;
@@ -510,6 +510,10 @@ static void on_cl_l2cap_init(tBTA_JV_L2CAP_CL_INIT* p_init, uint32_t id) {
   sock = btsock_l2cap_find_by_id_l(id);
   if (!sock) {
     log::error("Unable to find l2cap socket with socket_id:{}", id);
+    // Closed before it learned its handle: nothing else will close the channel.
+    if (p_init->status == tBTA_JV_STATUS::SUCCESS) {
+      BTA_JvL2capClose(p_init->handle, id, btsock_l2cap_cbk);
+    }
     return;
   }
 
@@ -641,6 +645,10 @@ static void on_l2cap_connect(tBTA_JV* p_data, uint32_t id) {
   l2cap_socket* sock = btsock_l2cap_find_by_id_l(id);
   if (!sock) {
     log::error("Unable to find l2cap socket with socket_id:{}", id);
+    // The channel has no owner left.
+    if (psm_open->status == tBTA_JV_STATUS::SUCCESS) {
+      BTA_JvL2capClose(psm_open->handle, id, btsock_l2cap_cbk);
+    }
     return;
   }
 
@@ -659,6 +667,7 @@ static void on_l2cap_connect(tBTA_JV* p_data, uint32_t id) {
         on_srv_l2cap_psm_connect_offload_l(psm_open, sock);
       }
     }
+    BTA_JvSetPmProfile(psm_open->handle, BTA_JV_PM_ID_1, BTA_JV_CONN_OPEN);
     // Update data length to get better throughput on CoC
     if (get_btm_client_interface().ble.BTM_SetBleDataLength(le_open->rem_bda, BTM_BLE_DATA_SIZE_MAX,
                                                             /*is_privileged_client*/ false) !=
@@ -777,7 +786,7 @@ static void on_l2cap_data_ind(tBTA_JV* /* evt */, uint32_t id) {
         btsock_thread_add_fd(pth, sock->our_fd, BTSOCK_L2CAP, SOCK_THREAD_FD_WR, sock->id);
       } else {  // connection must be dropped
         log::warn("Closing socket as unable to push data to socket socket_id:{}", sock->id);
-        BTA_JvL2capClose(sock->handle);
+        BTA_JvL2capClose(sock->handle, sock->id, btsock_l2cap_cbk);
         btsock_l2cap_free_l(sock, BTSOCK_ERROR_RECEIVE_DATA_FAILURE);
         return;
       }
@@ -800,7 +809,6 @@ static void btsock_l2cap_cbk(tBTA_JV_EVT event, tBTA_JV* p_data, uint32_t l2cap_
 
     case BTA_JV_L2CAP_OPEN_EVT:
       on_l2cap_connect(p_data, l2cap_socket_id);
-      BTA_JvSetPmProfile(p_data->l2c_open.handle, BTA_JV_PM_ID_1, BTA_JV_CONN_OPEN);
       break;
 
     case BTA_JV_L2CAP_CLOSE_EVT:
@@ -1367,7 +1375,5 @@ static void on_srv_l2cap_psm_connect_offload_l(tBTA_JV_L2CAP_OPEN* p_open, l2cap
 }
 
 namespace bluetooth::testing {
-void btsock_l2cap_cbk_for_test(tBTA_JV_EVT event, tBTA_JV* p_data, uint32_t l2cap_socket_id) {
-  btsock_l2cap_cbk(event, p_data, l2cap_socket_id);
-}
+tBTA_JV_L2CAP_CBACK* const btsock_l2cap_cbk_for_test = btsock_l2cap_cbk;
 }  // namespace bluetooth::testing

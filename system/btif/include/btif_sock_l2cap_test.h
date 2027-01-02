@@ -19,5 +19,5 @@
 #include "bta/include/bta_jv_api.h"
 
 namespace bluetooth::testing {
-void btsock_l2cap_cbk_for_test(tBTA_JV_EVT event, tBTA_JV* p_data, uint32_t l2cap_socket_id);
+extern tBTA_JV_L2CAP_CBACK* const btsock_l2cap_cbk_for_test;
 }  // namespace bluetooth::testing
