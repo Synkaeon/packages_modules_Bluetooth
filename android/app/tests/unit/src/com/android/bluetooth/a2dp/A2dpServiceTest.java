@@ -35,10 +35,13 @@ import static com.google.common.truth.Truth.assertThat;
 
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
+import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.argThat;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.clearInvocations;
+import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.never;
@@ -55,7 +58,9 @@ import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothStatusCodes;
 import android.bluetooth.BluetoothUuid;
 import android.companion.CompanionDeviceManager;
+import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -76,6 +81,7 @@ import com.android.bluetooth.btservice.ActiveDeviceManager;
 import com.android.bluetooth.btservice.SilenceDeviceManager;
 import com.android.bluetooth.flags.Flags;
 import com.android.bluetooth.storage.BaseRealStorageManagerTest;
+import com.android.bluetooth.storage.BluetoothStorageManager;
 import com.android.tests.bluetooth.BluetoothTestRunner;
 import com.android.tests.bluetooth.FlagsWrapper;
 import com.android.tests.bluetooth.MockitoRule;
@@ -96,6 +102,7 @@ import org.mockito.verification.VerificationMode;
 import platform.test.runner.parameterized.Parameters;
 
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -116,6 +123,11 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
 
     private static final int MAX_CONNECTED_AUDIO_DEVICES = 5;
     private static final Duration TIMEOUT = Duration.ofSeconds(1);
+    private static final String SSC_UHQ_PREFERENCE_FILE = "a2dp_ssc_uhq";
+    private static final long SSC_UHQ_ON = 2001;
+    private static final long SSC_UHQ_OFF = 2000;
+    // Native codec type of SSC, as in A2dpCodecConfig
+    private static final int SSC_NATIVE_CODEC_TYPE = 11;
 
     private final BluetoothDevice mDevice = getTestDevice(5);
     private final CompanionDeviceManager mCompanionDeviceManager =
@@ -128,6 +140,7 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
     private A2dpService mA2dpService;
     private int mExpectedEnableStorageCalls;
     private int mExpectedDisableStorageCalls;
+    private Context mDeviceProtectedContext;
 
     @Parameters(name = "{0}")
     public static List<FlagsWrapper> getParams() {
@@ -144,6 +157,13 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
         mLooper = new TestLooper();
 
         TestUtils.mockGetSystemService(mAdapterService, AudioManager.class, mAudioManager);
+        setA2dpOutput(mDevice);
+        doReturn((long) BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(any(BluetoothDevice.class));
+        doReturn(BluetoothA2dp.OPTIONAL_CODECS_PREF_UNKNOWN)
+                .when(mStorage)
+                .getA2dpOptionalCodecsEnabled(any(BluetoothDevice.class));
         doReturn(InstrumentationRegistry.getInstrumentation().getContext().getResources())
                 .when(mAdapterService)
                 .getResources();
@@ -158,6 +178,15 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
         doReturn(false).when(mAdapterService).isQuietModeEnabled();
         doReturn(mSilenceDeviceManager).when(mAdapterService).getSilenceDeviceManager();
 
+        mDeviceProtectedContext =
+                InstrumentationRegistry.getInstrumentation()
+                        .getContext()
+                        .createDeviceProtectedStorageContext();
+        doReturn(mDeviceProtectedContext)
+                .when(mAdapterService)
+                .createDeviceProtectedStorageContext();
+        getSscUhqPreferences().edit().clear().commit();
+
         mA2dpService =
                 new A2dpService(
                         mAdapterService,
@@ -167,6 +196,8 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
                         mCompanionDeviceManager,
                         mLooper.getLooper());
         mA2dpService.setAvailable(true);
+        // Automatic codec replays run in place, so the verifications stay synchronous.
+        mA2dpService.setSscUhqExecutor(Runnable::run);
 
         // Get a device for testing
         doReturn(BluetoothDevice.BOND_BONDED)
@@ -181,6 +212,7 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
     public void tearDown() {
         assertThat(mLooper.dispatchAll()).isEqualTo(0);
         mA2dpService.cleanup();
+        getSscUhqPreferences().edit().clear().commit();
     }
 
     @SafeVarargs
@@ -1063,16 +1095,1166 @@ public class A2dpServiceTest extends BaseRealStorageManagerTest {
 
     private void reportA2dpOutputAdded(BluetoothDevice device) {
         setA2dpOutput(device);
+        dispatchA2dpOutputAdded(new AudioDeviceInfo[] {mA2dpOutput});
+    }
+
+    @Test
+    public void testUnsupportedSscRatePreservesStoredCodecReplayAndPreferences() {
+        connectDeviceWithStoredAacAndNoOutput();
+        BluetoothCodecConfig sbc = codecConfig(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC);
+        BluetoothCodecConfig aac = codecConfig(BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC);
+        List<BluetoothCodecConfig> capabilities = List.of(sbc, aac, sscCapability(false));
+        reportCodecStatus(new BluetoothCodecStatus(sbc, capabilities, capabilities));
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        SSC_UHQ_ON));
+
+        verify(mStorage, never()).setA2dpCodecIdPreference(any(), anyLong());
+        assertThat(getSscUhqPreferences().contains(mDevice.getAddress())).isFalse();
+        verifyAacRequested(never());
+        reportA2dpOutputAdded(mDevice);
+        verifyAacRequested(times(1));
+    }
+
+    @Test
+    public void testManualSscRequiresMandatoryCodec() {
+        BluetoothCodecConfig capability = sscCapability(true);
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(capability));
+        List<BluetoothCodecConfig> capabilities = List.of(capability);
+        reportCodecStatus(
+                new BluetoothCodecStatus(
+                        sscStatus(capability, 48000, 24, SSC_UHQ_OFF).getCodecConfig(),
+                        capabilities,
+                        capabilities));
+        takeAllNativeRequests();
+
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        SSC_UHQ_ON));
+
+        verify(mStorage, never()).setA2dpCodecIdPreference(any(), anyLong());
+        assertThat(getSscUhqPreferences().contains(mDevice.getAddress())).isFalse();
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqPreferenceTurnsOnForUhqRequest() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_NONE,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_NONE,
+                        SSC_UHQ_ON));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+
+        setSscUhqPreference(false);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        SSC_UHQ_ON));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+
+        setSscUhqPreference(false);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        0));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+    }
+
+    @Test
+    public void testSscUhqPreferenceTurnsOffForDefaultRequest() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_NONE,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_NONE,
+                        SSC_UHQ_OFF));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        SSC_UHQ_OFF));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_48000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                        0));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_44100,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        0));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+    }
+
+    @Test
+    public void testSscUhqPreferenceUnchangedWithoutHint() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        BluetoothCodecConfig noHint =
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_NONE,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_NONE,
+                        0);
+
+        mA2dpService.setCodecConfigPreference(mDevice, noHint);
+        assertThat(getSscUhqPreferences().contains(mDevice.getAddress())).isFalse();
+
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(mDevice, noHint);
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+
+        setSscUhqPreference(false);
+        mA2dpService.setCodecConfigPreference(mDevice, noHint);
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+    }
+
+    @Test
+    public void testNonSscRequestKeepsSscUhqPreference() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+
+        // A UHQ-looking SBC request does not turn the preference on
+        setSscUhqPreference(false);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        SSC_UHQ_ON,
+                        0,
+                        0,
+                        0));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+
+        // A default-looking SBC request does not turn the preference off
+        setSscUhqPreference(true);
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
+                        BluetoothCodecConfig.SAMPLE_RATE_44100,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        SSC_UHQ_OFF,
+                        0,
+                        0,
+                        0));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+    }
+
+    @Test
+    public void testSscUhqReplayWaitsForA2dpOutput() {
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        doReturn(getTestDevice(6).getAddress()).when(mA2dpOutput).getAddress();
+        reportA2dpOutputAdded();
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        doReturn(mDevice.getAddress()).when(mA2dpOutput).getAddress();
+        reportA2dpOutputAdded();
+        reportA2dpOutputAdded();
+
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getExtendedCodecType().getCodecId())
+                .isEqualTo(BluetoothCodecType.CODEC_ID_SSC);
+        assertThat(requests.get(0).getCodecSpecific1()).isEqualTo(SSC_UHQ_ON);
+    }
+
+    @Test
+    public void testCodecIdReplayWaitsForA2dpOutput() {
+        doReturn(BluetoothCodecType.CODEC_ID_AAC)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(mDevice);
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        doReturn(getTestDevice(6).getAddress()).when(mA2dpOutput).getAddress();
+        reportA2dpOutputAdded();
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        doReturn(mDevice.getAddress()).when(mA2dpOutput).getAddress();
+        reportA2dpOutputAdded();
+        reportA2dpOutputAdded();
+
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getExtendedCodecType().getCodecId())
+                .isEqualTo(BluetoothCodecType.CODEC_ID_AAC);
+    }
+
+    @Test
+    public void testDisablingOptionalCodecsClearsOptionalCodecChoice() {
+        doReturn(BluetoothCodecType.CODEC_ID_AAC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED);
+
+        verify(mStorage)
+                .setA2dpCodecIdPreference(mDevice, BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE);
+    }
+
+    @Test
+    public void testEnablingOptionalCodecsClearsSbcChoice() {
+        doReturn(BluetoothCodecType.CODEC_ID_SBC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED);
+
+        verify(mStorage)
+                .setA2dpCodecIdPreference(mDevice, BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE);
+    }
+
+    @Test
+    public void testOptionalCodecsKeepMatchingCodecChoice() {
+        doReturn(BluetoothCodecType.CODEC_ID_SBC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED);
+
+        doReturn(BluetoothCodecType.CODEC_ID_AAC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_ENABLED);
+
+        verify(mStorage, times(0)).setA2dpCodecIdPreference(any(), anyLong());
+    }
+
+    @Test
+    public void testDisablingOptionalCodecsInvalidatesDeferredChoice() {
+        doReturn(BluetoothCodecType.CODEC_ID_AAC).when(mStorage).getA2dpCodecIdPreference(mDevice);
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED);
+
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(0);
+    }
+
+    @Test
+    public void testDisablingOptionalCodecsDropsDeferredUhqWithoutCodecChoice() {
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+
+        mA2dpService.setOptionalCodecsEnabled(mDevice, BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED);
+
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(0);
+        reportA2dpOutputAdded();
+        assertThat(takeSscUhqRequests()).isEmpty();
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+    }
+
+    @Test
+    public void testDisabledOptionalCodecsBlockStaleSscUhqReplay() {
+        doReturn(BluetoothA2dp.OPTIONAL_CODECS_PREF_DISABLED)
+                .when(mStorage)
+                .getA2dpOptionalCodecsEnabled(mDevice);
+        connectActiveSscDeviceWithoutOutput();
+        setSscUhqPreference(true);
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+
+        reportCodecStatus(status);
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(0);
+        reportA2dpOutputAdded();
+        reportCodecStatus(status);
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+    }
+
+    @Test
+    public void testNonSscCodecIdReplayTakesPriorityOverSscUhq() {
+        doReturn(BluetoothCodecType.CODEC_ID_AAC)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(mDevice);
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(takeAllNativeRequests()).isEmpty();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+
+        reportA2dpOutputAdded();
+
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getExtendedCodecType().getCodecId())
+                .isEqualTo(BluetoothCodecType.CODEC_ID_AAC);
+    }
+
+    @Test
+    public void testDeferredCodecReplaysDroppedAfterDisconnect() {
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        // Defer UHQ first, then defer the stored codec-ID replay on the same link.
+        doReturn(BluetoothCodecType.CODEC_ID_AAC)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(mDevice);
+        mA2dpService.updateOptionalCodecsSupport(mDevice);
+        assertThat(takeAllNativeRequests()).isEmpty();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(2);
+
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(0);
+        // Reconnect without requesting a new codec-ID replay or reporting a new codec status.
+        doReturn((long) BluetoothStorageManager.CODEC_ID_PREFERENCE_NONE)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(mDevice);
+        connectDevice(mDevice);
+        doReturn(BluetoothCodecType.CODEC_ID_AAC)
+                .when(mStorage)
+                .getA2dpCodecIdPreference(mDevice);
+        reportA2dpOutputAdded();
+
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testA2dpOutputAddedDuringQueryResumesSscUhqReplay() {
+        connectActiveSscDeviceWithoutOutput();
+        setSscUhqPreference(true);
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+
+        AudioDeviceInfo[] outputs = {mA2dpOutput};
+        doAnswer(
+                        invocation -> {
+                            dispatchA2dpOutputAdded(outputs);
+                            return null;
+                        })
+                .doReturn(outputs)
+                .when(mAudioManager)
+                .getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+
+        queued.remove(0).run();
+        assertThat(takeAllNativeRequests()).isEmpty();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+        assertThat(queued).hasSize(1);
+
+        queued.remove(0).run();
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getCodecSpecific1()).isEqualTo(SSC_UHQ_ON);
+    }
+
+    private void connectActiveSscDeviceWithoutOutput() {
+        doReturn(new AudioDeviceInfo[0])
+                .when(mAudioManager)
+                .getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        BluetoothCodecConfig ssc =
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_48000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                        SSC_UHQ_OFF);
+        BluetoothCodecConfig aac =
+                new BluetoothCodecConfig.Builder()
+                        .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC)
+                        .setSampleRate(BluetoothCodecConfig.SAMPLE_RATE_48000)
+                        .setBitsPerSample(BluetoothCodecConfig.BITS_PER_SAMPLE_16)
+                        .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+                        .build();
+        List<BluetoothCodecConfig> capabilities =
+                List.of(sbcCapability(), aac, sscCapability(true));
+        connectDeviceWithCodecStatus(
+                mDevice, new BluetoothCodecStatus(ssc, capabilities, capabilities));
+        doReturn(true).when(mMockNativeInterface).setActiveDevice(mDevice);
+        assertThat(mA2dpService.setActiveDevice(mDevice)).isTrue();
+    }
+
+    private void reportA2dpOutputAdded() {
+        AudioDeviceInfo[] outputs = {mA2dpOutput};
+        doReturn(outputs).when(mAudioManager).getDevices(AudioManager.GET_DEVICES_OUTPUTS);
+        dispatchA2dpOutputAdded(outputs);
+    }
+
+    private void dispatchA2dpOutputAdded(AudioDeviceInfo[] outputs) {
         ArgumentCaptor<AudioDeviceCallback> callbacks =
                 ArgumentCaptor.forClass(AudioDeviceCallback.class);
         ArgumentCaptor<Handler> handlers = ArgumentCaptor.forClass(Handler.class);
         verify(mAudioManager, atLeast(1))
                 .registerAudioDeviceCallback(callbacks.capture(), handlers.capture());
-        // The stored codec callback is registered last with either active-device handling flag
-        AudioDeviceCallback callback = callbacks.getValue();
-        handlers.getValue()
-                .post(() -> callback.onAudioDevicesAdded(new AudioDeviceInfo[] {mA2dpOutput}));
+        // The replay callback is registered last with either active-device handling flag.
+        AudioDeviceCallback replayCallback = callbacks.getValue();
+        handlers.getValue().post(() -> replayCallback.onAudioDevicesAdded(outputs));
         dispatchAtLeastOneMessage();
+    }
+
+    @Test
+    public void testSscUhqRequestedOnFirstSscUpdate() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        List<BluetoothCodecConfig> requests = takeSscUhqRequests();
+        assertThat(requests).hasSize(1);
+        BluetoothCodecConfig request = requests.get(0);
+        assertThat(request.getSampleRate()).isEqualTo(BluetoothCodecConfig.SAMPLE_RATE_96000);
+        assertThat(request.getBitsPerSample()).isEqualTo(BluetoothCodecConfig.BITS_PER_SAMPLE_32);
+        assertThat(request.getCodecSpecific1()).isEqualTo(SSC_UHQ_ON);
+    }
+
+    @Test
+    public void testSscUhqRequestedOnReconnectWithIdenticalSscConfig() {
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        // Use up every attempt of the first connection
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+        }
+        assertThat(takeSscUhqRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS);
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).isEmpty();
+
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+        // The same SSC config is reported while connecting: the request is made when the device
+        // reaches CONNECTED, not at the next codec event
+        generateConnectionMessageFromNative(mDevice, STATE_CONNECTING, STATE_DISCONNECTED);
+        // Offload suppresses the broadcast when the audio parameters are unchanged.
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).isEmpty();
+        generateConnectionMessageFromNative(mDevice, STATE_CONNECTED, STATE_CONNECTING);
+        assertThat(takeSscUhqRequests()).hasSize(1);
+
+        // Another report of it asks again, the count started over at the disconnect
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqNotRequestedAtConnectedFromPreviousLinkStatus() {
+        setSscUhqPreference(true);
+        connectDeviceWithCodecStatus(
+                mDevice, sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(takeSscUhqRequests()).hasSize(1);
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+
+        // The state machine still holds the SSC status of the previous link, but this link has
+        // not reported one yet
+        connectDevice(mDevice);
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqRequestedAgainWhileCurrentStaysNotUhq() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+            assertThat(takeSscUhqRequests()).hasSize(1);
+        }
+
+        // The attempts are used up
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).isEmpty();
+        reportCodecStatus(sscStatus(sscCapability(true), 44100, 16, SSC_UHQ_OFF));
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqNotRequestedWhenAlreadyActive() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        reportCodecStatus(sscStatus(sscCapability(true), 96000, 32, SSC_UHQ_ON));
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqNotRequestedWithout96kCapability() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(false)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        reportCodecStatus(sscStatus(sscCapability(false), 48000, 24, SSC_UHQ_OFF));
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqNotRequestedWhenPreferenceOff() {
+        setSscUhqPreference(false);
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        takeSscUhqRequests();
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqNotRequestedWhenNotConnected() {
+        setSscUhqPreference(true);
+
+        // A device without a connection reports an SSC status
+        mA2dpService.sscCodecStatusUpdated(
+                mDevice, sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqRequestedWhenStatusArrivedWhileConnecting() {
+        setSscUhqPreference(true);
+
+        // The SSC status arrives while the device is still connecting: no request until CONNECTED
+        connectDeviceWithCodecStatus(
+                mDevice, sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqAttemptNotCountedWhenRequestNeverReachesNative() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        // Without the mandatory codec among the selectable ones the request is dropped
+        BluetoothCodecConfig sscCapability = sscCapability(true);
+        BluetoothCodecStatus withoutMandatory =
+                new BluetoothCodecStatus(
+                        sscRequest(
+                                BluetoothCodecConfig.SAMPLE_RATE_48000,
+                                BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                                SSC_UHQ_OFF),
+                        Arrays.asList(sscCapability),
+                        Arrays.asList(sscCapability));
+        for (int i = 0; i <= A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(withoutMandatory);
+        }
+        assertThat(takeSscUhqRequests()).isEmpty();
+
+        // Every attempt is still available once the request can go out
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+        }
+        assertThat(takeSscUhqRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS);
+    }
+
+    @Test
+    public void testSscUhqRequestRunsOnItsExecutor() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        // The state machine only queued the request
+        assertThat(queued).hasSize(1);
+        assertThat(takeSscUhqRequests()).isEmpty();
+        queued.get(0).run();
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqQueuedRequestDroppedAfterUserTurnsItOff() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+
+        // The user turns UHQ off before the queued request runs
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_48000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                        SSC_UHQ_OFF));
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+        assertThat(queued).hasSize(2);
+        queued.forEach(Runnable::run);
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+    }
+
+    @Test
+    public void testManualOffDuringAutomaticOnIsSentLast() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        takeAllNativeRequests();
+        setSscUhqPreference(true);
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+        BluetoothCodecConfig off =
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_48000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                        SSC_UHQ_OFF);
+        // Native has accepted ON but the cached status still says OFF.
+        doAnswer(
+                        invocation -> {
+                            mA2dpService.setCodecConfigPreference(mDevice, off);
+                            return true;
+                        })
+                .doReturn(true)
+                .when(mMockNativeInterface)
+                .setCodecConfigPreference(
+                        eq(mDevice),
+                        argThat(configs -> configs.length == 1 && configs[0] != null));
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+        queued.remove(0).run();
+        assertThat(queued).hasSize(1);
+        assertThat(getSscUhqPreferences().contains(mDevice.getAddress())).isTrue();
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+        queued.remove(0).run();
+
+        List<BluetoothCodecConfig> sent = takeAllNativeRequests();
+        assertThat(sent).hasSize(2);
+        assertThat(sent.get(0).getCodecSpecific1()).isEqualTo(SSC_UHQ_ON);
+        assertThat(sent.get(1)).isEqualTo(off);
+    }
+
+    @Test
+    public void testManualSbcMatchingCachedStatusOverridesPendingAutomaticUhq() {
+        BluetoothCodecStatus sbc = sbcStatus(sscCapability(true));
+        connectDeviceWithCodecStatus(mDevice, sbc);
+        takeAllNativeRequests();
+        setSscUhqPreference(true);
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(takeSscUhqRequests()).hasSize(1);
+
+        // An SBC report arrives before native confirms the automatic UHQ request.
+        reportCodecStatus(sbc);
+        takeAllNativeRequests();
+        mA2dpService.setCodecConfigPreference(mDevice, sbc.getCodecConfig());
+
+        assertThat(takeAllNativeRequests()).containsExactly(sbc.getCodecConfig());
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+    }
+
+    @Test
+    public void testManualOffReplacesDeferredAutomaticOn() {
+        setSscUhqPreference(true);
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+        BluetoothCodecConfig off =
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_NONE,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_NONE,
+                        SSC_UHQ_OFF);
+        mA2dpService.setCodecConfigPreference(mDevice, off);
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        doReturn(false).when(mA2dpOutput).isSink();
+        reportA2dpOutputAdded();
+        assertThat(takeAllNativeRequests()).isEmpty();
+        reportA2dpOutputAdded(mDevice);
+        reportA2dpOutputAdded(mDevice);
+        assertThat(takeAllNativeRequests()).containsExactly(off);
+    }
+
+    @Test
+    public void testUnbondRemovesOnlyThisDevicesChoiceAndCancelsReplay() {
+        setSscUhqPreference(true);
+        String other = getTestDevice(6).getAddress();
+        getSscUhqPreferences().edit().putBoolean(other, false).apply();
+        connectActiveSscDeviceWithoutOutput();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(1);
+
+        mA2dpService.bondStateChanged(
+                mDevice, BluetoothDevice.BOND_NONE, BluetoothDevice.TRANSPORT_BREDR);
+        dispatchAtLeastOneMessage();
+        assertThat(getSscUhqPreferences().contains(mDevice.getAddress())).isFalse();
+        assertThat(getSscUhqPreferences().contains(other)).isTrue();
+        assertThat(getSscUhqPreferences().getBoolean(other, true)).isFalse();
+        assertThat(mA2dpService.getDeferredCodecReplayCount(mDevice)).isEqualTo(0);
+        reportA2dpOutputAdded(mDevice);
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqQueuedRequestRequiresBondAtExecution() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        takeAllNativeRequests();
+        setSscUhqPreference(true);
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+        doReturn(BluetoothDevice.BOND_NONE).when(mAdapterService).getBondState(mDevice);
+        queued.remove(0).run();
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testStoredCodecWaitsForFreshStatusAfterReconnect() {
+        connectDeviceWithStoredAacAndNoOutput();
+        BluetoothCodecStatus status = mA2dpService.getCodecStatus(mDevice);
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+
+        connectDevice(mDevice);
+        reportA2dpOutputAdded(mDevice);
+        verifyAacRequested(never());
+        reportCodecStatus(status);
+        verifyAacRequested(times(1));
+    }
+
+    @Test
+    public void testSscUhqRequestDoesNotChangeStoredPreference() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+        }
+
+        assertThat(takeSscUhqRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS);
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isTrue();
+        verify(mStorage, times(0)).setA2dpCodecIdPreference(any(), anyLong());
+    }
+
+    @Test
+    public void testUserSscRequestResetsSscUhqAttempts() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+        }
+        assertThat(takeSscUhqRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS);
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).isEmpty();
+
+        // A user request for SSC, here for UHQ again, starts the count over
+        mA2dpService.setCodecConfigPreference(
+                mDevice,
+                sscRequest(
+                        BluetoothCodecConfig.SAMPLE_RATE_96000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_32,
+                        SSC_UHQ_ON));
+        takeSscUhqRequests();
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqAttemptsResetByCodecSwitch() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS; i++) {
+            reportCodecStatus(status);
+        }
+        assertThat(takeSscUhqRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS);
+
+        reportCodecStatus(sbcStatus(sscCapability(true)));
+        assertThat(takeSscUhqRequests()).isEmpty();
+
+        reportCodecStatus(status);
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqOffRequestedWhenUhqActiveAndChoiceOff() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(false);
+        takeAllNativeRequests();
+
+        // The peer or an earlier automatic request left UHQ active against the stored choice
+        reportCodecStatus(sscStatus(sscCapability(true), 96000, 32, SSC_UHQ_ON));
+
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        BluetoothCodecConfig request = requests.get(0);
+        assertThat(request.getCodecPriority())
+                .isEqualTo(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST);
+        assertThat(request.getSampleRate()).isEqualTo(BluetoothCodecConfig.SAMPLE_RATE_NONE);
+        assertThat(request.getBitsPerSample()).isEqualTo(BluetoothCodecConfig.BITS_PER_SAMPLE_NONE);
+        assertThat(request.getChannelMode()).isEqualTo(BluetoothCodecConfig.CHANNEL_MODE_STEREO);
+        assertThat(request.getCodecSpecific1()).isEqualTo(SSC_UHQ_OFF);
+        assertThat(mA2dpService.getSscUhqPreference(mDevice)).isFalse();
+    }
+
+    @Test
+    public void testSscUhqOffNotRequestedWithoutStoredChoice() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        takeAllNativeRequests();
+
+        // The peer chose UHQ and the user never made a choice: UHQ stays
+        reportCodecStatus(sscStatus(sscCapability(true), 96000, 32, SSC_UHQ_ON));
+
+        // Any request counts, neither an off nor an unexpected on
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqDisconnectClearsBeforeLaterCodecEvent() {
+        setSscUhqPreference(true);
+        connectDeviceWithCodecStatus(
+                mDevice, sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(takeSscUhqRequests()).hasSize(1);
+
+        // The state machine reports the disconnect and the next link's codec status in this order
+        // before the looper runs the posted handlers
+        mA2dpService.handleConnectionStateChanged(mDevice, STATE_CONNECTED, STATE_DISCONNECTED);
+        mA2dpService.sscCodecStatusUpdated(
+                mDevice, sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        mA2dpService.handleConnectionStateChanged(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+        takeSscUhqRequests();
+        dispatchAtLeastOneMessage();
+
+        // The posted DISCONNECTED did not forget the codec status of the new link
+        assertThat(takeSscUhqRequests()).hasSize(1);
+    }
+
+    @Test
+    public void testSscUhqQueuedRequestDroppedWithoutNewLinkStatus() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+
+        // The link ends and a new one connects before the task runs, without a codec event. The
+        // state machine still holds the previous link's status.
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+        connectDevice(mDevice);
+        queued.get(0).run();
+
+        assertThat(takeSscUhqRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqRequestDroppedAfterCleanup() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+        assertThat(queued).hasSize(1);
+
+        // Only the stop: the link, the status and the attempts are all still valid
+        mA2dpService.stopSscUhqRequests();
+        queued.get(0).run();
+
+        assertThat(takeAllNativeRequests()).isEmpty();
+    }
+
+    @Test
+    public void testSscUhqTaskFromPreviousLinkDroppedAfterNewLinkStatus() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeAllNativeRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+        BluetoothCodecStatus status = sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF);
+
+        // Link A queues a task
+        reportCodecStatus(status);
+        assertThat(queued).hasSize(1);
+
+        // Link A ends, link B connects and reports its own codec status, which queues its task
+        generateConnectionMessageFromNative(mDevice, STATE_DISCONNECTED, STATE_CONNECTED);
+        connectDevice(mDevice);
+        reportCodecStatus(status);
+        assertThat(queued).hasSize(2);
+
+        // The task of link A sees the codec status of link B but does not belong to it
+        queued.get(0).run();
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        // The task of link B is not charged for it
+        queued.get(1).run();
+        assertThat(takeAllNativeRequests()).hasSize(1);
+
+        // One attempt is spent, the rest of the budget is left
+        mA2dpService.setSscUhqExecutor(Runnable::run);
+        for (int i = 0; i < A2dpService.SSC_UHQ_MAX_ATTEMPTS + 2; i++) {
+            reportCodecStatus(status);
+        }
+        assertThat(takeAllNativeRequests()).hasSize(A2dpService.SSC_UHQ_MAX_ATTEMPTS - 1);
+    }
+
+    @Test
+    public void testRejectedNonSscUserRequestDoesNotBlockSscUhq() {
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability(true)));
+        setSscUhqPreference(true);
+        takeAllNativeRequests();
+
+        // AAC is not selectable for this device, so the codec config rejects the request
+        BluetoothCodecConfig aacRequest =
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
+                        BluetoothCodecConfig.SAMPLE_RATE_44100,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        0,
+                        0,
+                        0,
+                        0);
+        mA2dpService.setCodecConfigPreference(mDevice, aacRequest);
+        assertThat(takeAllNativeRequests()).isEmpty();
+
+        reportCodecStatus(sscStatus(sscCapability(true), 48000, 24, SSC_UHQ_OFF));
+
+        List<BluetoothCodecConfig> requests = takeAllNativeRequests();
+        assertThat(requests).hasSize(1);
+        assertThat(requests.get(0).getCodecSpecific1()).isEqualTo(SSC_UHQ_ON);
+    }
+
+    @Test
+    public void testNonSscUserRequestBlocksQueuedSscUhq() {
+        BluetoothCodecConfig aacCapability =
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT,
+                        BluetoothCodecConfig.SAMPLE_RATE_44100
+                                | BluetoothCodecConfig.SAMPLE_RATE_48000,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        0,
+                        0,
+                        0,
+                        0);
+        BluetoothCodecConfig sscCapability = sscCapability(true);
+        List<BluetoothCodecConfig> capabilities =
+                Arrays.asList(sbcCapability(), aacCapability, sscCapability);
+        BluetoothCodecStatus status =
+                new BluetoothCodecStatus(
+                        sscRequest(
+                                BluetoothCodecConfig.SAMPLE_RATE_48000,
+                                BluetoothCodecConfig.BITS_PER_SAMPLE_24,
+                                SSC_UHQ_OFF),
+                        capabilities,
+                        capabilities);
+        connectDeviceWithCodecStatus(mDevice, sbcStatus(sscCapability));
+        setSscUhqPreference(true);
+        takeSscUhqRequests();
+        List<Runnable> queued = new ArrayList<>();
+        mA2dpService.setSscUhqExecutor(queued::add);
+
+        reportCodecStatus(status);
+        assertThat(queued).hasSize(1);
+
+        // The user picks AAC while the automatic request waits
+        BluetoothCodecConfig aacRequest =
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
+                        BluetoothCodecConfig.SAMPLE_RATE_44100,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        0,
+                        0,
+                        0,
+                        0);
+        mA2dpService.setCodecConfigPreference(mDevice, aacRequest);
+        assertThat(queued).hasSize(2);
+        queued.forEach(Runnable::run);
+
+        List<BluetoothCodecConfig> sent = takeAllNativeRequests();
+        assertThat(sent).hasSize(1);
+        assertThat(sent.get(0).getCodecType())
+                .isEqualTo(BluetoothCodecConfig.SOURCE_CODEC_TYPE_AAC);
+    }
+
+    private SharedPreferences getSscUhqPreferences() {
+        return mDeviceProtectedContext.getSharedPreferences(
+                SSC_UHQ_PREFERENCE_FILE, Context.MODE_PRIVATE);
+    }
+
+    private void setSscUhqPreference(boolean enabled) {
+        assertThat(
+                        getSscUhqPreferences()
+                                .edit()
+                                .putBoolean(mDevice.getAddress(), enabled)
+                                .commit())
+                .isTrue();
+    }
+
+    private static BluetoothCodecType sscCodecType() {
+        return new BluetoothCodecType(
+                SSC_NATIVE_CODEC_TYPE,
+                BluetoothCodecType.CODEC_ID_SSC,
+                "SSC");
+    }
+
+    private static BluetoothCodecConfig sscRequest(
+            int sampleRate, int bitsPerSample, long codecSpecific1) {
+        return new BluetoothCodecConfig.Builder()
+                .setExtendedCodecType(sscCodecType())
+                .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST)
+                .setSampleRate(sampleRate)
+                .setBitsPerSample(bitsPerSample)
+                .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+                .setCodecSpecific1(codecSpecific1)
+                .build();
+    }
+
+    private static BluetoothCodecConfig sscCapability(boolean with96k) {
+        int sampleRates =
+                BluetoothCodecConfig.SAMPLE_RATE_44100 | BluetoothCodecConfig.SAMPLE_RATE_48000;
+        int bits =
+                BluetoothCodecConfig.BITS_PER_SAMPLE_16 | BluetoothCodecConfig.BITS_PER_SAMPLE_24;
+        if (with96k) {
+            sampleRates |= BluetoothCodecConfig.SAMPLE_RATE_96000;
+            bits |= BluetoothCodecConfig.BITS_PER_SAMPLE_32;
+        }
+        return new BluetoothCodecConfig.Builder()
+                .setExtendedCodecType(sscCodecType())
+                .setCodecPriority(BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT)
+                .setSampleRate(sampleRates)
+                .setBitsPerSample(bits)
+                .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+                .build();
+    }
+
+    private static BluetoothCodecConfig sbcCapability() {
+        return buildBluetoothCodecConfig(
+                BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC,
+                BluetoothCodecConfig.CODEC_PRIORITY_DEFAULT,
+                BluetoothCodecConfig.SAMPLE_RATE_44100 | BluetoothCodecConfig.SAMPLE_RATE_48000,
+                BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                BluetoothCodecConfig.CHANNEL_MODE_STEREO | BluetoothCodecConfig.CHANNEL_MODE_MONO,
+                0,
+                0,
+                0,
+                0);
+    }
+
+    /** Codec status with SBC (the mandatory codec) as the current codec. */
+    private static BluetoothCodecStatus sbcStatus(BluetoothCodecConfig sscCapability) {
+        BluetoothCodecConfig current =
+                buildBluetoothCodecConfig(
+                        BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC,
+                        BluetoothCodecConfig.CODEC_PRIORITY_HIGHEST,
+                        BluetoothCodecConfig.SAMPLE_RATE_44100,
+                        BluetoothCodecConfig.BITS_PER_SAMPLE_16,
+                        BluetoothCodecConfig.CHANNEL_MODE_STEREO,
+                        0,
+                        0,
+                        0,
+                        0);
+        List<BluetoothCodecConfig> capabilities = Arrays.asList(sbcCapability(), sscCapability);
+        return new BluetoothCodecStatus(current, capabilities, capabilities);
+    }
+
+    /** Codec status with SSC as the current codec. */
+    private static BluetoothCodecStatus sscStatus(
+            BluetoothCodecConfig sscCapability, int rateHz, int bits, long codecSpecific1) {
+        int sampleRate =
+                switch (rateHz) {
+                    case 44100 -> BluetoothCodecConfig.SAMPLE_RATE_44100;
+                    case 48000 -> BluetoothCodecConfig.SAMPLE_RATE_48000;
+                    default -> BluetoothCodecConfig.SAMPLE_RATE_96000;
+                };
+        int bitsPerSample =
+                switch (bits) {
+                    case 16 -> BluetoothCodecConfig.BITS_PER_SAMPLE_16;
+                    case 24 -> BluetoothCodecConfig.BITS_PER_SAMPLE_24;
+                    default -> BluetoothCodecConfig.BITS_PER_SAMPLE_32;
+                };
+        List<BluetoothCodecConfig> capabilities = Arrays.asList(sbcCapability(), sscCapability);
+        return new BluetoothCodecStatus(
+                sscRequest(sampleRate, bitsPerSample, codecSpecific1), capabilities, capabilities);
+    }
+
+    /** Delivers a codec status from native and runs the state machine. */
+    private void reportCodecStatus(BluetoothCodecStatus codecStatus) {
+        mA2dpService.onCodecConfigChangedFromNative(mDevice, codecStatus);
+        dispatchAtLeastOneMessage();
+    }
+
+    /** Returns the SSC UHQ requests sent to native since the previous call, then forgets them. */
+    private List<BluetoothCodecConfig> takeSscUhqRequests() {
+        return takeSscRequests(SSC_UHQ_ON);
+    }
+
+    /**
+     * Returns the SSC requests with the given codec specific 1 sent to native since the previous
+     * call, then forgets every request.
+     */
+    private List<BluetoothCodecConfig> takeSscRequests(long codecSpecific1) {
+        List<BluetoothCodecConfig> requests = new ArrayList<>();
+        for (BluetoothCodecConfig config : takeAllNativeRequests()) {
+            if (config.getExtendedCodecType() != null
+                    && config.getExtendedCodecType().getCodecId() == BluetoothCodecType.CODEC_ID_SSC
+                    && config.getCodecSpecific1() == codecSpecific1) {
+                requests.add(config);
+            }
+        }
+        return requests;
+    }
+
+    /** Returns every single-config request sent to native since the previous call, then forgets. */
+    private List<BluetoothCodecConfig> takeAllNativeRequests() {
+        ArgumentCaptor<BluetoothCodecConfig[]> captor =
+                ArgumentCaptor.forClass(BluetoothCodecConfig[].class);
+        verify(mMockNativeInterface, atLeast(0))
+                .setCodecConfigPreference(eq(mDevice), captor.capture());
+        List<BluetoothCodecConfig> requests = new ArrayList<>();
+        for (BluetoothCodecConfig[] configs : captor.getAllValues()) {
+            if (configs.length == 1) {
+                requests.add(configs[0]);
+            }
+        }
+        clearInvocations(mMockNativeInterface);
+        return requests;
     }
 
     private void connectDeviceWithCodecStatus(

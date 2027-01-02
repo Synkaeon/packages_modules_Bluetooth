@@ -485,6 +485,39 @@ public class BluetoothCodecConfigTest {
     }
 
     @Test
+    public void testBluetoothCodecConfig_ssc_compares_codec_specific_1() {
+        BluetoothCodecType ssc = new BluetoothCodecType(11, BluetoothCodecType.CODEC_ID_SSC, "SSC");
+        BluetoothCodecConfig uhq =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(ssc)
+                        .setSampleRate(BluetoothCodecConfig.SAMPLE_RATE_96000)
+                        .setBitsPerSample(BluetoothCodecConfig.BITS_PER_SAMPLE_32)
+                        .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+                        .setCodecSpecific1(2001)
+                        .build();
+        BluetoothCodecConfig off =
+                new BluetoothCodecConfig.Builder()
+                        .setExtendedCodecType(ssc)
+                        .setChannelMode(BluetoothCodecConfig.CHANNEL_MODE_STEREO)
+                        .setCodecSpecific1(2000)
+                        .build();
+        BluetoothCodecConfig sbc1 =
+                new BluetoothCodecConfig.Builder()
+                        .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
+                        .setCodecSpecific1(1)
+                        .build();
+        BluetoothCodecConfig sbc2 =
+                new BluetoothCodecConfig.Builder()
+                        .setCodecType(BluetoothCodecConfig.SOURCE_CODEC_TYPE_SBC)
+                        .setCodecSpecific1(2)
+                        .build();
+
+        assertThat(uhq.sameCodecSpecificParameters(off)).isFalse();
+        assertThat(uhq.sameCodecSpecificParameters(uhq)).isTrue();
+        assertThat(sbc1.sameCodecSpecificParameters(sbc2)).isTrue();
+    }
+
+    @Test
     public void testBluetoothCodecConfig_different_code_specific_2() {
         BluetoothCodecConfig bcc1 =
                 buildBluetoothCodecConfig(

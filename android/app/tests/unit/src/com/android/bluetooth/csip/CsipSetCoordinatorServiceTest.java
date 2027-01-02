@@ -475,9 +475,17 @@ public class CsipSetCoordinatorServiceTest {
                 hasExtra(BluetoothDevice.EXTRA_DEVICE, mDevice3),
                 hasExtra(BluetoothCsipSetCoordinator.EXTRA_CSIS_GROUP_ID, group_id));
 
-        // Bond and connect Device 2.
-        mService.bondStateChanged(
-                mDevice2, BluetoothDevice.BOND_BONDED, BluetoothDevice.TRANSPORT_LE);
+        // UUID discovery can run after the pending member notification is consumed.
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP))
+                .containsExactly(mDevice1);
+        mService.bondStateChanged(mDevice2, BluetoothDevice.BOND_BONDING, BluetoothDevice.TRANSPORT_LE);
+        assertThat(mService.mFoundSetMemberToGroupId).doesNotContainKey(mDevice2);
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP))
+                .containsExactly(mDevice1);
+        mService.bondStateChanged(mDevice2, BluetoothDevice.BOND_BONDED, BluetoothDevice.TRANSPORT_LE);
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP))
+                .containsExactly(mDevice1);
+
         mService.connect(mDevice2);
         mLooper.dispatchAll();
 
@@ -485,6 +493,8 @@ public class CsipSetCoordinatorServiceTest {
 
         mNativeCallback.onDeviceAvailable(
                 getByteAddress(mDevice2), group_id, group_size, 0x02, new UUID(uuidMsb, uuidLsb));
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP))
+                .containsExactly(mDevice1, mDevice2);
         verifyOrderedIntentSent(hasAction(ACTION_CSIS_DEVICE_AVAILABLE));
         mNativeCallback.onConnectionStateChanged(getByteAddress(mDevice2), STATE_CONNECTED);
         mService.connectionStateChanged(mDevice2, STATE_CONNECTING, STATE_CONNECTED);
@@ -623,6 +633,22 @@ public class CsipSetCoordinatorServiceTest {
         assertThat(mService.mGroupIdToConnectedDevices.get(group_id_2).size())
                 .isEqualTo(group_size);
         assertThat(mService.mGroupIdToConnectedDevices.get(group_id).size()).isEqualTo(group_size);
+    }
+
+    @Test
+    public void pairingHint_removedBeforeGroupIdIsReused() {
+        int groupId = 1;
+        UUID uuid = BluetoothUuid.CAP.getUuid();
+        mNativeCallback.onDeviceAvailable(getByteAddress(mDevice1), groupId, 2, 1, uuid);
+        mNativeCallback.onSetMemberAvailable(getByteAddress(mDevice2), groupId);
+        mService.bondStateChanged(
+                mDevice2, BluetoothDevice.BOND_BONDING, BluetoothDevice.TRANSPORT_LE);
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP))
+                .containsExactly(mDevice1);
+
+        mService.bondStateChanged(mDevice1, BluetoothDevice.BOND_NONE, BluetoothDevice.TRANSPORT_LE);
+        mNativeCallback.onDeviceAvailable(getByteAddress(mDevice3), groupId, 2, 1, uuid);
+        assertThat(mService.getGroupDevicesForPairing(mDevice2, BluetoothUuid.CAP)).isEmpty();
     }
 
     @Test

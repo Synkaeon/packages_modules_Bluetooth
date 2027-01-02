@@ -20,18 +20,23 @@
 
 #include "btif_sock_rfc.h"
 
+#include <base/functional/bind.h>
 #include <bluetooth/log.h>
 #include <bluetooth/metrics/bluetooth_event.h>
 #include <bluetooth/metrics/os_metrics.h>
 #include <bluetooth/types/address.h>
 #include <bluetooth/types/uuid.h>
 #include <com_android_bluetooth_flags.h>
+#include <poll.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 
+#include <array>
+#include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <span>
 
 #include "bta/include/bta_jv_api.h"
 #include "bta/include/bta_jv_co.h"
@@ -40,9 +45,11 @@
 #include "btif/include/btif_sock.h"
 #include "btif/include/btif_sock_l2cap.h"
 #include "btif/include/btif_sock_logging.h"
+#include "btif/include/btif_sock_rfc_test.h"
 #include "btif/include/btif_sock_sdp.h"
 #include "btif/include/btif_sock_thread.h"
 #include "btif/include/btif_sock_util.h"
+#include "btif_sock_rfc_sensor.h"
 #include "btif_status.h"
 #include "common/time_util.h"
 #include "gd/os/rand.h"
@@ -55,6 +62,7 @@
 #include "osi/include/osi.h"  // INVALID_FD
 #include "stack/include/bt_hdr.h"
 #include "stack/include/btm_client_interface.h"
+#include "stack/include/main_thread.h"
 #include "stack/include/port_api.h"
 
 using bluetooth::Uuid;
@@ -73,6 +81,10 @@ typedef struct {
   int server : 1;
   int connected : 1;
   int closing : 1;
+  unsigned preemptible : 1;
+  unsigned waiting_for_port : 1;
+  unsigned opening : 1;
+  unsigned head_tracker : 1;
 } flags_t;
 
 typedef struct {
@@ -110,6 +122,9 @@ typedef struct {
   uint64_t endpoint_id;               // ID of the hub end point
   bool is_accepting;                  // is app accepting on server socket?
   uint64_t connection_start_time_ms;  // Timestamp when the connection state started
+  uint32_t sensor_owner_id;
+  uint32_t sensor_client_id;
+  rfcomm_sensor::Stream sensor;
 } rfc_slot_t;
 
 static rfc_slot_t rfc_slots[MAX_RFC_CHANNEL];
@@ -123,6 +138,8 @@ static void cleanup_rfc_slot(rfc_slot_t* rs, btsock_error_code_t error_code);
 static void jv_dm_cback(tBTA_JV_EVT event, tBTA_JV* p_data, uint32_t id);
 static uint32_t rfcomm_cback(tBTA_JV_EVT event, tBTA_JV* p_data, uint32_t rfcomm_slot_id);
 static bool send_app_scn(rfc_slot_t* rs);
+static bool send_app_connect_signal(int fd, const RawAddress* addr, int channel, int status,
+                                    int send_fd, uint64_t socket_id);
 static void handle_discovery_comp(tBTA_JV_STATUS status, int scn, uint32_t id);
 static uint64_t btif_rfc_sock_generate_socket_id();
 
@@ -132,15 +149,13 @@ BtStatus btsock_rfc_init(int poll_thread_handle, uid_set_t* set) {
   pth = poll_thread_handle;
   uid_set = set;
 
-  memset(rfc_slots, 0, sizeof(rfc_slots));
-  for (size_t i = 0; i < ARRAY_SIZE(rfc_slots); ++i) {
-    rfc_slots[i].scn = -1;
-    rfc_slots[i].sdp_handle = 0;
-    rfc_slots[i].fd = INVALID_FD;
-    rfc_slots[i].app_fd = INVALID_FD;
-    rfc_slots[i].incoming_queue = list_new(osi_free);
-    log::assert_that(rfc_slots[i].incoming_queue != nullptr,
-                     "assert failed: rfc_slots[i].incoming_queue != NULL");
+  for (auto& slot : rfc_slots) {
+    slot = {};
+    slot.scn = -1;
+    slot.fd = INVALID_FD;
+    slot.app_fd = INVALID_FD;
+    slot.incoming_queue = list_new(osi_free);
+    log::assert_that(slot.incoming_queue != nullptr, "Failed to allocate RFCOMM queue");
   }
 
   BTA_JvEnable(jv_dm_cback);
@@ -273,6 +288,8 @@ static rfc_slot_t* alloc_rfc_slot(const RawAddress* addr, const char* name, cons
   slot->id = rfc_slot_id;
   slot->f.server = server;
   slot->role = server;
+  slot->f.preemptible = !server && (flags & BTSOCK_FLAG_RFCOMM_PREEMPTIBLE) != 0;
+  slot->f.head_tracker = !server && (flags & BTSOCK_FLAG_RFCOMM_HEAD_TRACKER) != 0;
   slot->tx_bytes = 0;
   slot->rx_bytes = 0;
   return slot;
@@ -428,6 +445,223 @@ BtStatus btsock_rfc_listen(const char* service_name, const Uuid* service_uuid, i
   return BtifStatus();
 }
 
+// The socket lock protects the owner and requester. BTA opens the actual port
+// on the Bluetooth main thread.
+static btsock_error_code_t open_client_port(rfc_slot_t* slot) {
+  const bool has_sdp = slot->is_service_uuid_valid;
+  const uint64_t sdp_duration_ms = has_sdp ? slot->sdp_end_time_ms - slot->sdp_start_time_ms : 0;
+  RfcommCfgInfo cfg = {};
+  if (has_sdp && slot->data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
+    cfg.init_credit_present = true;
+    cfg.rx_mtu_present = slot->mtu > 0;
+    cfg.rx_mtu = slot->mtu;
+    cfg.data_path = slot->data_path;
+  }
+  if (BTA_JvRfcommConnect(slot->security, slot->scn, slot->addr, rfcomm_cback, slot->id, cfg,
+                          slot->app_uid, sdp_duration_ms) != tBTA_JV_STATUS::SUCCESS) {
+    return BTSOCK_ERROR_CONNECTION_FAILURE;
+  }
+  slot->f.opening = true;
+  return send_app_scn(slot) ? BTSOCK_ERROR_NONE : BTSOCK_ERROR_SEND_SCN_FAILURE;
+}
+
+static constexpr auto kYieldCheckInterval = std::chrono::milliseconds(50);
+// The stack's DLC disconnect timeout is three seconds after sending DISC.
+static constexpr auto kYieldTimeout = std::chrono::seconds(5);
+
+static constexpr auto kSensorRetryInterval = std::chrono::milliseconds(250);
+static const Uuid kHeadTrackerControlService =
+        Uuid::FromString("2e73a4ad-332d-41fc-90e2-16bef06523f2").value();
+static const Uuid kLegacyService = Uuid::FromString("00001102-0000-1000-8000-00805f9b34fd").value();
+static const Uuid kSerialService = Uuid::FromString("00001101-0000-1000-8000-00805f9b34fb").value();
+
+static bool valid_accessory_request(const Uuid& uuid, int channel, int flags,
+                                    btsock_data_path_t data_path) {
+  const int policy = flags & (BTSOCK_FLAG_RFCOMM_HEAD_TRACKER | BTSOCK_FLAG_RFCOMM_PREEMPTIBLE);
+  if (!policy) {
+    return true;
+  }
+  if (flags & (BTSOCK_FLAG_LE_COC | BTSOCK_FLAG_L2CAP_TAP | BTSOCK_FLAG_L2CAP_PREEMPTIBLE)) {
+    return false;
+  }
+  if (data_path != BTSOCK_DATA_PATH_NO_OFFLOAD || channel != -1 || (flags & BTSOCK_FLAG_NO_SDP)) {
+    return false;
+  }
+  if (policy == BTSOCK_FLAG_RFCOMM_PREEMPTIBLE) {
+    return uuid == kHeadTrackerControlService || uuid == kLegacyService || uuid == kSerialService;
+  }
+  constexpr int secure = BTSOCK_FLAG_ENCRYPT | BTSOCK_FLAG_AUTH;
+  return policy == BTSOCK_FLAG_RFCOMM_HEAD_TRACKER && uuid == kHeadTrackerControlService &&
+         (flags & secure) == secure;
+}
+
+static bool can_host_head_tracker(const rfc_slot_t& slot) {
+  return !slot.role && !slot.f.server && !slot.f.head_tracker && !slot.f.preemptible &&
+         slot.data_path == BTSOCK_DATA_PATH_NO_OFFLOAD &&
+         (slot.security & BTM_SEC_OUT_FLAGS) == BTM_SEC_OUT_FLAGS &&
+         slot.service_uuid == kHeadTrackerControlService;
+}
+
+static void update_sensor_stream(uint32_t owner_id);
+
+static bool schedule_sensor_update(rfc_slot_t* owner) {
+  if (!owner->sensor.tick_pending) {
+    owner->sensor.tick_pending =
+            do_in_main_thread_delayed(base::BindOnce(update_sensor_stream, owner->id),
+                                      kSensorRetryInterval)
+                    .isSuccess();
+  }
+  return owner->sensor.tick_pending;
+}
+
+// Runs on the same stack thread as BTA's application-data writes.
+static bool write_sensor_command(rfc_slot_t* owner, uint8_t operation) {
+  int queued = 0;
+  if (owner->f.outgoing_congest || ioctl(owner->fd, FIONREAD, &queued) != 0 || queued != 0) {
+    return false;
+  }
+  const auto frame = rfcomm_sensor::Command(operation);
+  uint16_t written = 0;
+  const int status =
+          PORT_WriteData(owner->rfc_port_handle, reinterpret_cast<const char*>(frame.data()),
+                         frame.size(), &written);
+  return status == PORT_SUCCESS && written == frame.size();
+}
+
+static void update_sensor_stream(uint32_t owner_id) {
+  std::unique_lock<std::recursive_mutex> lock(slot_lock);
+  rfc_slot_t* owner = find_rfc_slot_by_id(owner_id);
+  if (owner == nullptr) {
+    return;
+  }
+  owner->sensor.tick_pending = false;
+  if (!is_init_done() || !owner->f.connected || !can_host_head_tracker(*owner) ||
+      owner->rfc_port_handle <= 0 || owner->rfc_port_handle > UINT8_MAX) {
+    return;
+  }
+  owner->sensor.Update(std::chrono::steady_clock::now(), [owner](uint8_t operation) {
+    return write_sensor_command(owner, operation);
+  });
+  if (!owner->sensor.demand && !owner->sensor.started) {
+    return;
+  }
+  if (!schedule_sensor_update(owner) && owner->sensor_client_id != 0) {
+    if (rfc_slot_t* client = find_rfc_slot_by_id(owner->sensor_client_id)) {
+      cleanup_rfc_slot(client, BTSOCK_ERROR_CONNECTION_FAILURE);
+    }
+  }
+}
+
+static bool set_sensor_demand(rfc_slot_t* owner, bool enabled) {
+  if (owner->sensor.demand == enabled) {
+    return true;
+  }
+  owner->sensor.demand = enabled;
+  const auto now = std::chrono::steady_clock::now();
+  if (enabled) {
+    owner->sensor.next_write = now;
+    return schedule_sensor_update(owner);
+  }
+  owner->sensor.detach_deadline = now + rfcomm_sensor::Stream::kKeepAliveInterval;
+  if (owner->sensor.started && is_init_done()) {
+    schedule_sensor_update(owner);
+  }
+  return true;
+}
+
+static btsock_error_code_t connect_head_tracker(rfc_slot_t* slot) {
+  for (auto& owner : rfc_slots) {
+    if (!owner.id || !owner.f.connected || !can_host_head_tracker(owner) ||
+        owner.addr != slot->addr || owner.scn != slot->scn || owner.rfc_port_handle <= 0 ||
+        owner.rfc_port_handle > UINT8_MAX) {
+      continue;
+    }
+    if (owner.sensor_client_id != 0) {
+      break;
+    }
+    slot->sensor_owner_id = owner.id;
+    owner.sensor_client_id = slot->id;
+    owner.sensor.rx.Reset();
+    if (!send_app_scn(slot) ||
+        !send_app_connect_signal(slot->fd, &slot->addr, slot->scn, 0, INVALID_FD, 0)) {
+      break;
+    }
+    slot->f.connected = true;
+    log::info("Sharing RFCOMM head tracking on channel {} from slot {} to slot {}", owner.scn,
+              owner.id, slot->id);
+    return BTSOCK_ERROR_NONE;
+  }
+  return BTSOCK_ERROR_CONNECTION_FAILURE;
+}
+
+static void open_client_after_yield(uint32_t id, std::chrono::steady_clock::time_point deadline) {
+  std::unique_lock<std::recursive_mutex> lock(slot_lock);
+  rfc_slot_t* slot = find_rfc_slot_by_id(id);
+  if (!slot || !slot->f.waiting_for_port || !is_init_done()) {
+    return;
+  }
+  pollfd fd{.fd = slot->fd, .events = POLLRDHUP, .revents = 0};
+  if (poll(&fd, 1, 0) != 0) {
+    cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
+    return;
+  }
+  // The close command is asynchronous. Wait until its port has been released
+  // before asking BTA to allocate a new port for the same channel.
+  if (PORT_HasOutgoingConnection(slot->scn, slot->addr)) {
+    if (std::chrono::steady_clock::now() >= deadline ||
+        !do_in_main_thread_delayed(base::BindOnce(open_client_after_yield, id, deadline),
+                                   kYieldCheckInterval)) {
+      cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
+    }
+    return;
+  }
+
+  slot->f.waiting_for_port = false;
+  const auto error = open_client_port(slot);
+  if (error != BTSOCK_ERROR_NONE) {
+    cleanup_rfc_slot(slot, error);
+  }
+}
+
+static bool defer_client_open(uint32_t id) {
+  const auto deadline = std::chrono::steady_clock::now() + kYieldTimeout;
+  return do_in_main_thread_delayed(base::BindOnce(open_client_after_yield, id, deadline),
+                                   kYieldCheckInterval)
+          .isSuccess();
+}
+
+static btsock_error_code_t connect_client_port(rfc_slot_t* slot,
+                                               bool (*defer)(uint32_t) = defer_client_open) {
+  if (slot->f.head_tracker) {
+    return connect_head_tracker(slot);
+  }
+  rfc_slot_t* owner = nullptr;
+  for (auto& peer : rfc_slots) {
+    if (!peer.id || &peer == slot || peer.role || peer.f.head_tracker || peer.addr != slot->addr ||
+        peer.scn != slot->scn) {
+      continue;
+    }
+    if (peer.f.waiting_for_port ||
+        (slot->f.preemptible && (peer.f.opening || peer.rfc_handle || peer.f.connected))) {
+      return BTSOCK_ERROR_CONNECTION_FAILURE;
+    }
+    if (peer.f.preemptible && !peer.f.closing && (peer.f.opening || peer.rfc_handle)) {
+      owner = &peer;
+    }
+  }
+  if (!owner) {
+    return open_client_port(slot);
+  }
+
+  if (!defer(slot->id)) {
+    return BTSOCK_ERROR_CONNECTION_FAILURE;
+  }
+  slot->f.waiting_for_port = true;
+  log::info("Yielding RFCOMM channel {} from slot {} to slot {}", slot->scn, owner->id, slot->id);
+  cleanup_rfc_slot(owner, BTSOCK_ERROR_NONE);
+  return BTSOCK_ERROR_NONE;
+}
+
 BtStatus btsock_rfc_connect(RawAddress bd_addr, const Uuid* service_uuid, int channel, int* sock_fd,
                             int flags, int app_uid, btsock_data_path_t data_path,
                             const char* socket_name, uint64_t hub_id, uint64_t endpoint_id,
@@ -450,25 +684,27 @@ BtStatus btsock_rfc_connect(RawAddress bd_addr, const Uuid* service_uuid, int ch
 
   std::unique_lock<std::recursive_mutex> lock(slot_lock);
 
-  rfc_slot_t* slot = alloc_rfc_slot(&bd_addr, nullptr, *service_uuid, channel, flags, false);
+  const Uuid& uuid = service_uuid ? *service_uuid : Uuid::kEmpty;
+  if (!valid_accessory_request(uuid, channel, flags, data_path)) {
+    return BtifStatus(PARM_INVALID);
+  }
+  rfc_slot_t* slot = alloc_rfc_slot(&bd_addr, nullptr, uuid, channel, flags, false);
   if (!slot) {
     log::error("unable to allocate RFCOMM slot. bd_addr:{}", bd_addr);
     return BtifStatus(NOMEM);
   }
 
-  if (!service_uuid || service_uuid->IsEmpty()) {
-    tBTA_JV_STATUS ret = BTA_JvRfcommConnect(slot->security, slot->scn, slot->addr, rfcomm_cback,
-                                             slot->id, RfcommCfgInfo{}, slot->app_uid, 0);
-    if (ret != tBTA_JV_STATUS::SUCCESS) {
-      log::error("unable to initiate RFCOMM connection. status:{}, scn:{}, bd_addr:{}",
-                 bta_jv_status_text(ret), slot->scn, slot->addr);
-      cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
-      return BtifStatus(SOCKET_ERROR);
-    }
-
-    if (!send_app_scn(slot)) {
-      log::error("send_app_scn() failed, closing slot_id:{}", slot->id);
-      cleanup_rfc_slot(slot, BTSOCK_ERROR_SEND_SCN_FAILURE);
+  slot->app_uid = app_uid;
+  slot->data_path = data_path;
+  if (data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD &&
+      !btsock_rfc_get_offload_mtu(max_rx_packet_size, &slot->mtu)) {
+    cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
+    return BtifStatus(UNSUPPORTED);
+  }
+  if (uuid.IsEmpty()) {
+    const auto error = connect_client_port(slot);
+    if (error != BTSOCK_ERROR_NONE) {
+      cleanup_rfc_slot(slot, error);
       return BtifStatus(SOCKET_ERROR);
     }
   } else {
@@ -487,19 +723,12 @@ BtStatus btsock_rfc_connect(RawAddress bd_addr, const Uuid* service_uuid, int ch
 
   *sock_fd = slot->app_fd;    // Transfer ownership of fd to caller.
   slot->app_fd = INVALID_FD;  // Drop our reference to the fd.
-  slot->app_uid = app_uid;
-  slot->data_path = data_path;
   if (socket_name) {
     strncpy(slot->socket_name, socket_name, sizeof(slot->socket_name) - 1);
     slot->socket_name[sizeof(slot->socket_name) - 1] = '\0';
   }
   slot->hub_id = hub_id;
   slot->endpoint_id = endpoint_id;
-  if (data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
-    if (!btsock_rfc_get_offload_mtu(max_rx_packet_size, &slot->mtu)) {
-      return BtifStatus(UNSUPPORTED);
-    }
-  }
   btsock_thread_add_fd(pth, slot->fd, BTSOCK_RFCOMM, SOCK_THREAD_FD_RD, slot->id);
 
   return BtifStatus();
@@ -530,6 +759,22 @@ static void free_rfc_slot_scn(rfc_slot_t* slot) {
 }
 
 static void cleanup_rfc_slot(rfc_slot_t* slot, btsock_error_code_t error_code) {
+  if (slot->sensor_client_id != 0) {
+    const uint32_t client_id = slot->sensor_client_id;
+    slot->sensor_client_id = 0;
+    if (rfc_slot_t* client = find_rfc_slot_by_id(client_id)) {
+      client->sensor_owner_id = 0;
+      cleanup_rfc_slot(client, BTSOCK_ERROR_NONE);
+    }
+  }
+  if (slot->sensor_owner_id != 0) {
+    if (rfc_slot_t* owner = find_rfc_slot_by_id(slot->sensor_owner_id)) {
+      owner->sensor_client_id = 0;
+      set_sensor_demand(owner, false);
+    }
+  }
+  slot->sensor_owner_id = 0;
+  slot->sensor = {};
   if (slot->fd != INVALID_FD) {
     shutdown(slot->fd, SHUT_RDWR);
     close(slot->fd);
@@ -621,11 +866,16 @@ static void on_cl_rfc_init(tBTA_JV_RFCOMM_CL_INIT* p_init, uint32_t id) {
   if (!slot) {
     log::error("RFCOMM slot_id {} not found. p_init->status={}", id,
                bta_jv_status_text(p_init->status));
+    if (p_init->status == tBTA_JV_STATUS::SUCCESS) {
+      // The app may have closed while the connect command was queued.
+      BTA_JvRfcommClose(p_init->handle, id);
+    }
   } else if (p_init->status != tBTA_JV_STATUS::SUCCESS) {
     log::warn("INIT unsuccessful, status {}. Cleaning up slot_id {}",
               bta_jv_status_text(p_init->status), slot->id);
     cleanup_rfc_slot(slot, BTSOCK_ERROR_CLIENT_INIT_FAILURE);
   } else {
+    slot->f.opening = false;
     slot->rfc_handle = p_init->handle;
   }
 }
@@ -1147,7 +1397,7 @@ static void handle_discovery_comp(tBTA_JV_STATUS status, int scn, uint32_t id) {
   slot->sdp_end_time_ms = common::time_gettimeofday_us() / 1000;
   sdp_duration_ms = slot->sdp_end_time_ms - slot->sdp_start_time_ms;
 
-  if (status != tBTA_JV_STATUS::SUCCESS || !scn) {
+  if (status != tBTA_JV_STATUS::SUCCESS || scn <= 0 || scn > MAX_RFC_CHANNEL) {
     log::error(
             "SDP service discovery completed for slot_id: {} with the result status: {}, scn: {}",
             id, bta_jv_status_text(status), scn);
@@ -1157,33 +1407,11 @@ static void handle_discovery_comp(tBTA_JV_STATUS status, int scn, uint32_t id) {
     return;
   }
 
-  // Setup optional configurations
-  RfcommCfgInfo cfg = {};
-  // For hardware offload data path, host stack sets the initial credits to 0. The offload
-  // stack should send initial credits to peer device through RFCOMM signaling command when
-  // the data path is switched successfully.
-  if (slot->data_path == BTSOCK_DATA_PATH_HARDWARE_OFFLOAD) {
-    cfg.init_credit_present = true;
-    cfg.init_credit = 0;
-    cfg.rx_mtu_present = slot->mtu > 0;
-    cfg.rx_mtu = slot->mtu;
-    cfg.data_path = slot->data_path;
-  }
-
-  if (BTA_JvRfcommConnect(slot->security, scn, slot->addr, rfcomm_cback, slot->id, cfg,
-                          slot->app_uid, sdp_duration_ms) != tBTA_JV_STATUS::SUCCESS) {
-    log::warn("BTA_JvRfcommConnect() returned BTA_JV_FAILURE for RFCOMM slot_id:{}", id);
-    cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
-    return;
-  }
-  // Establish connection if successfully found channel number to connect.
   slot->scn = scn;
   slot->f.doing_sdp_request = false;
-
-  if (!send_app_scn(slot)) {
-    log::warn("send_app_scn() failed, closing slot_id {}", slot->id);
-    cleanup_rfc_slot(slot, BTSOCK_ERROR_SEND_SCN_FAILURE);
-    return;
+  const auto error = connect_client_port(slot);
+  if (error != BTSOCK_ERROR_NONE) {
+    cleanup_rfc_slot(slot, error);
   }
 }
 
@@ -1288,6 +1516,33 @@ static bool btsock_rfc_read_signaled_on_listen_socket(int fd, int /* flags */, u
   return true;
 }
 
+static bool read_sensor_demand(rfc_slot_t* client) {
+  if (!client->f.connected || client->sensor_owner_id == 0) {
+    return false;
+  }
+  rfc_slot_t* owner = find_rfc_slot_by_id(client->sensor_owner_id);
+  if (!owner || owner->sensor_client_id != client->id || !can_host_head_tracker(*owner)) {
+    return false;
+  }
+  std::array<uint8_t, 16> commands;
+  ssize_t count;
+  OSI_NO_INTR(count = recv(client->fd, commands.data(), commands.size(), MSG_DONTWAIT));
+  if (count > 0) {
+    const auto received = std::span(commands).first(static_cast<size_t>(count));
+    for (uint8_t command : received) {
+      if (command != rfcomm_sensor::kPoseOff && command != rfcomm_sensor::kPoseOn) {
+        return false;
+      }
+    }
+    if (!set_sensor_demand(owner, received.back() == rfcomm_sensor::kPoseOn)) {
+      return false;
+    }
+  } else if (count == 0 || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+    return false;
+  }
+  return true;
+}
+
 void btsock_rfc_signaled(int fd, int flags, uint32_t id) {
   bool need_close = false;
   btsock_error_code_t error_code = BTSOCK_ERROR_NONE;
@@ -1300,6 +1555,21 @@ void btsock_rfc_signaled(int fd, int flags, uint32_t id) {
 
   if (fd != slot->fd) {
     log::warn("fd={} is not slot->fd={}", fd, slot->fd);
+    return;
+  }
+
+  // The shared client can send local pose demand only. It never owns the RFCOMM port.
+  if (slot->f.head_tracker) {
+    if (!(flags & SOCK_THREAD_FD_EXCEPTION) && (flags & SOCK_THREAD_FD_RD) &&
+        read_sensor_demand(slot) &&
+        btsock_thread_add_fd(pth, slot->fd, BTSOCK_RFCOMM,
+                             SOCK_THREAD_FD_RD | SOCK_THREAD_ADD_FD_SYNC, slot->id)) {
+      return;
+    }
+    if (slot->f.doing_sdp_request) {
+      BTA_JvCancelDiscovery(slot->id);
+    }
+    cleanup_rfc_slot(slot, BTSOCK_ERROR_NONE);
     return;
   }
 
@@ -1344,6 +1614,37 @@ void btsock_rfc_signaled(int fd, int flags, uint32_t id) {
   }
 }
 
+static void forward_accessory_reports(rfc_slot_t* owner, std::span<const uint8_t> data) {
+  rfc_slot_t* client = find_rfc_slot_by_id(owner->sensor_client_id);
+  if (!client || !client->f.head_tracker || !client->f.connected ||
+      client->sensor_owner_id != owner->id || !can_host_head_tracker(*owner)) {
+    return;
+  }
+  bool failed = false;
+  owner->sensor.rx.Append(data, [&](std::span<const uint8_t> frame, uint16_t header) {
+    if (failed || (header & rfcomm_sensor::kFragmentFlag) != 0) {
+      return;
+    }
+    const uint8_t id = frame[3];
+    const bool pose = owner->sensor.demand && rfcomm_sensor::IsPose(frame);
+    // Status reports carry at least eight bytes of payload.
+    const bool status = frame.size() >= 15 &&
+                        (id == rfcomm_sensor::kStatus || id == rfcomm_sensor::kExtendedStatus);
+    if (!pose && !status) {
+      return;
+    }
+    if (pose) {
+      owner->sensor.last_report = std::chrono::steady_clock::now();
+    }
+    const ssize_t sent = send(client->fd, frame.data(), frame.size(), MSG_DONTWAIT | MSG_NOSIGNAL);
+    // Discard a blocked or partially written tap, never throttle the owner.
+    failed = sent != static_cast<ssize_t>(frame.size());
+  });
+  if (failed) {
+    cleanup_rfc_slot(client, BTSOCK_ERROR_SEND_TO_APP_FAILURE);
+  }
+}
+
 int bta_co_rfc_data_incoming(uint32_t id, BT_HDR* p_buf) {
   int app_uid = -1;
   uint64_t bytes_rx = 0;
@@ -1357,6 +1658,9 @@ int bta_co_rfc_data_incoming(uint32_t id, BT_HDR* p_buf) {
 
   app_uid = slot->app_uid;
   bytes_rx = p_buf->len;
+  if (slot->sensor_client_id != 0) {
+    forward_accessory_reports(slot, std::span(p_buf->data + p_buf->offset, p_buf->len));
+  }
 
   if (list_is_empty(slot->incoming_queue)) {
     switch (send_data_to_app(slot->fd, p_buf)) {
@@ -1417,6 +1721,9 @@ int bta_co_rfc_data_outgoing(uint32_t id, uint8_t* buf, uint16_t size) {
   OSI_NO_INTR(received = recv(slot->fd, buf, size, MSG_DONTWAIT));
 
   if (received > 0) {
+    if (can_host_head_tracker(*slot)) {
+      slot->sensor.ObserveOwner(std::span(buf, received), std::chrono::steady_clock::now());
+    }
     if (received < size) {
       log::info("Received less data than requested: {} < {}, which is normal.", received, size);
     }
@@ -1457,3 +1764,44 @@ BtStatus btsock_rfc_disconnect(RawAddress bd_addr) {
 
   return BtifStatus();
 }
+
+namespace bluetooth::testing {
+
+RfcTestSocket open_rfc_socket_for_test(const RawAddress& addr, const Uuid& uuid, int scn,
+                                       int flags) {
+  std::unique_lock<std::recursive_mutex> lock(slot_lock);
+  if (!valid_accessory_request(uuid, uuid.IsEmpty() ? scn : -1, flags,
+                               BTSOCK_DATA_PATH_NO_OFFLOAD)) {
+    return {};
+  }
+  auto* slot = alloc_rfc_slot(&addr, nullptr, uuid, scn, flags, false);
+  if (!slot) {
+    return {};
+  }
+  slot->app_uid = 10001;
+  if (connect_client_port(slot, [](uint32_t) { return true; }) != BTSOCK_ERROR_NONE) {
+    cleanup_rfc_slot(slot, BTSOCK_ERROR_CONNECTION_FAILURE);
+    return {};
+  }
+  if (slot->f.opening) {
+    slot->f.connected = true;
+    slot->rfc_port_handle = 1;
+    // Demand changes are driven synchronously without posting stack writes.
+    slot->sensor.tick_pending = true;
+  }
+  RfcTestSocket result{slot->id, slot->fd, slot->app_fd};
+  slot->app_fd = INVALID_FD;
+  return result;
+}
+
+bool read_rfc_demand_for_test(uint32_t id) {
+  std::unique_lock<std::recursive_mutex> lock(slot_lock);
+  auto* slot = find_rfc_slot_by_id(id);
+  return slot && read_sensor_demand(slot);
+}
+
+void resume_rfc_yield_for_test(uint32_t id) {
+  open_client_after_yield(id, std::chrono::steady_clock::now());
+}
+
+}  // namespace bluetooth::testing

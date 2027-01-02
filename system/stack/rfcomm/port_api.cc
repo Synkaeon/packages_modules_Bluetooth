@@ -460,6 +460,15 @@ int PORT_CheckConnection(uint8_t handle, RawAddress* bd_addr, uint16_t* p_lcid) 
   return PORT_SUCCESS;
 }
 
+bool PORT_HasOutgoingConnection(uint8_t scn, const RawAddress& bd_addr) {
+  for (const tPORT& port : rfc_cb.port.port) {
+    if (port.in_use && !port.is_server && port.scn == scn && port.bd_addr == bd_addr) {
+      return true;
+    }
+  }
+  return false;
+}
+
 static const tPORT* get_port_from_mcb(const tRFC_MCB* multiplexer_cb) {
   for (tPORT& port : rfc_cb.port.port) {
     if (port.p_mcb == multiplexer_cb) {

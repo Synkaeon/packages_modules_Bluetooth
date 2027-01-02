@@ -34,6 +34,8 @@ __BEGIN_DECLS
 // Internal software socket client policy, assigned by the socket service.
 #define BTSOCK_FLAG_L2CAP_TAP (1 << 27)  // Local Classic AACP subscription, never a transport
 #define BTSOCK_FLAG_L2CAP_PREEMPTIBLE (1 << 28)
+#define BTSOCK_FLAG_RFCOMM_HEAD_TRACKER (1 << 29)
+#define BTSOCK_FLAG_RFCOMM_PREEMPTIBLE (1 << 30)
 
 typedef enum {
   BTSOCK_RFCOMM = 1,

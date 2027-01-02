@@ -33,6 +33,7 @@
 #include "stack/include/a2dp_vendor_aac_eld.h"
 #include "stack/include/a2dp_vendor_aptx_adaptive.h"
 #include "stack/include/a2dp_vendor_opus_constants.h"
+#include "stack/include/a2dp_vendor_ssc.h"
 #include "stack/include/bt_hdr.h"
 
 namespace {
@@ -274,6 +275,7 @@ protected:
           break;
         case BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD:
         case BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE:
+        case BTAV_A2DP_CODEC_INDEX_SOURCE_SSC:
           supported = true;
           break;
         case BTAV_A2DP_CODEC_INDEX_SINK_SBC:
@@ -776,6 +778,7 @@ TEST_F(StackA2dpTest, test_a2dp_codec_index_str) {
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SINK_OPUS), "Opus SINK");
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD), "AAC-ELD");
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE), "aptX Adaptive");
+  EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_SOURCE_SSC), "SSC");
 
   // Test that the unknown codec string has not changed
   EXPECT_EQ(A2DP_CodecIndexStr(BTAV_A2DP_CODEC_INDEX_MAX), "UNKNOWN CODEC INDEX");
@@ -1388,4 +1391,476 @@ TEST_F(AptxAdaptiveR2_2Test, property_change_waits_for_the_next_codec) {
             A2DP_SUCCESS);
   EXPECT_EQ(A2DP_GetTrackSampleRate(result_), 48000);
   EXPECT_EQ(result_[19], 0x83);
+}
+
+namespace {
+
+// SSC Codec Information Element: LOSC, media type, codec type, vendor ID
+// 0x00000075 (LSB first), codec ID 0x0103 (LSB first), flags.
+void FillSscInfo(uint8_t* codec_info, uint8_t flags) {
+  memset(codec_info, 0, AVDT_CODEC_SIZE);
+  const uint8_t element[] = {9, 0x00, 0xff, 0x75, 0x00, 0x00, 0x00, 0x03, 0x01, flags};
+  memcpy(codec_info, element, sizeof(element));
+}
+
+// Negotiates SSC against a sink capability with a user codec configuration.
+class SscSourceWithUserConfig : public A2dpCodecConfigSscSource {
+public:
+  SscSourceWithUserConfig() : A2dpCodecConfigSscSource(BTAV_A2DP_CODEC_PRIORITY_DEFAULT) {}
+
+  tA2DP_STATUS Negotiate(uint8_t sink_flags, btav_a2dp_codec_sample_rate_t sample_rate,
+                         btav_a2dp_codec_bits_per_sample_t bits_per_sample,
+                         int64_t codec_specific_1, uint8_t* p_result) {
+    uint8_t sink_capability[AVDT_CODEC_SIZE];
+    FillSscInfo(sink_capability, sink_flags);
+    memset(p_result, 0, AVDT_CODEC_SIZE);
+    codec_user_config_.sample_rate = sample_rate;
+    codec_user_config_.bits_per_sample = bits_per_sample;
+    codec_user_config_.codec_specific_1 = codec_specific_1;
+    return setCodecConfig(sink_capability, true /* is_capability */, p_result);
+  }
+};
+
+}  // namespace
+
+TEST_F(A2dpCodecConfigTest, ssc_local_capability) {
+  EXPECT_EQ(BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD, 9);
+  EXPECT_EQ(BTAV_A2DP_CODEC_INDEX_SOURCE_APTX_ADAPTIVE, 10);
+  EXPECT_EQ(BTAV_A2DP_CODEC_INDEX_SOURCE_SSC, 11);
+  EXPECT_EQ(BTAV_A2DP_CODEC_INDEX_SOURCE_EXT_MIN, 12);
+  EXPECT_EQ(BTAV_A2DP_CODEC_INDEX_SOURCE_EXT_MAX, 16);
+  EXPECT_GE(AVDT_NUM_SEPS, BTAV_A2DP_CODEC_INDEX_SOURCE_EXT_MAX);
+  EXPECT_EQ(static_cast<uint64_t>(bluetooth::a2dp::CodecId::SSC), 0x01030075ffULL);
+
+  // 44.1 kHz | 48 kHz | unlimited bitrate | HiFi | UHQ v2.
+  const uint8_t expected[] = {9, 0x00, 0xff, 0x75, 0x00, 0x00, 0x00, 0x03, 0x01, 0x3e};
+
+  A2dpCodecConfig* codec_config = A2dpCodecConfig::createCodec(BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  ASSERT_NE(codec_config, nullptr);
+
+  AvdtpSepConfig avdt_cfg;
+  memset(&avdt_cfg, 0, sizeof(avdt_cfg));
+  ASSERT_TRUE(A2DP_InitCodecConfig(BTAV_A2DP_CODEC_INDEX_SOURCE_SSC, &avdt_cfg));
+  for (size_t i = 0; i < sizeof(expected); i++) {
+    EXPECT_EQ(avdt_cfg.codec_info[i], expected[i]) << "byte " << i;
+  }
+  EXPECT_STREQ(A2DP_CodecName(avdt_cfg.codec_info), "SSC");
+  EXPECT_EQ(A2DP_SourceCodecIndex(avdt_cfg.codec_info), BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  EXPECT_TRUE(A2DP_IsVendorSourceCodecValid(avdt_cfg.codec_info));
+  delete codec_config;
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_requires_configured_priority) {
+  uint8_t sink[AVDT_CODEC_SIZE];
+  FillSscInfo(sink, 0x3c);
+  uint8_t result[AVDT_CODEC_SIZE] = {};
+  btav_a2dp_codec_config_t disabled{};
+  disabled.codec_type = BTAV_A2DP_CODEC_INDEX_SOURCE_SSC;
+  disabled.codec_priority = BTAV_A2DP_CODEC_PRIORITY_DISABLED;
+  btav_a2dp_codec_config_t eld{};
+  eld.codec_type = BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD;
+  eld.codec_priority = static_cast<btav_a2dp_codec_priority_t>(10501);
+  for (const auto& priorities :
+       std::vector<std::vector<btav_a2dp_codec_config_t>>{{}, {eld}, {eld, disabled}}) {
+    A2dpCodecs codecs(priorities);
+    ASSERT_TRUE(codecs.init());
+    EXPECT_EQ(codecs.findSourceCodecConfig(sink), nullptr);
+    EXPECT_FALSE(codecs.setCodecConfig(sink, true, result, true));
+    ASSERT_FALSE(codecs.orderedSourceCodecs().empty());
+    EXPECT_EQ(codecs.orderedSourceCodecs().front()->codecIndex(),
+              BTAV_A2DP_CODEC_INDEX_SOURCE_AAC_ELD);
+  }
+
+  for (int priority : {10501, 11001}) {
+    btav_a2dp_codec_config_t ssc{};
+    ssc.codec_type = BTAV_A2DP_CODEC_INDEX_SOURCE_SSC;
+    ssc.codec_priority = static_cast<btav_a2dp_codec_priority_t>(priority);
+    A2dpCodecs codecs(std::vector<btav_a2dp_codec_config_t>{eld, ssc});
+    ASSERT_TRUE(codecs.init());
+    auto* codec = codecs.findSourceCodecConfig(sink);
+    ASSERT_NE(codec, nullptr);
+    EXPECT_EQ(codec->codecPriority(), ssc.codec_priority);
+    EXPECT_EQ(codecs.orderedSourceCodecs().front(), codec);
+    ASSERT_TRUE(codecs.setCodecConfig(sink, true, result, true));
+    EXPECT_EQ(result[9], 0x0c);
+  }
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_hifi_sink_cannot_negotiate_uhq) {
+  for (uint8_t flags : {0x3c, 0x3f}) {
+    SscSourceWithUserConfig codec;
+    uint8_t result[AVDT_CODEC_SIZE];
+    ASSERT_EQ(codec.Negotiate(flags, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                              BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, A2DP_SSC_UHQ_ON, result),
+              A2DP_SUCCESS);
+    EXPECT_EQ(result[9], 0x0c);
+    EXPECT_EQ(A2DP_GetTrackSampleRate(result), 48000);
+    EXPECT_EQ(A2DP_GetTrackBitsPerSample(result), 24);
+    auto selectable = codec.getCodecSelectableCapability();
+    EXPECT_FALSE(selectable.sample_rate & BTAV_A2DP_CODEC_SAMPLE_RATE_96000);
+    EXPECT_FALSE(selectable.bits_per_sample & BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32);
+    uint8_t peer[AVDT_CODEC_SIZE];
+    FillSscInfo(peer, 0x0a);
+    EXPECT_NE(codec.setCodecConfig(peer, false, result), A2DP_SUCCESS);
+    EXPECT_EQ(codec.getCodecConfig().codec_specific_1, A2DP_SSC_UHQ_OFF);
+    ASSERT_TRUE(codec.copyOutOtaCodecConfig(result));
+    EXPECT_EQ(result[9], 0x0c);
+  }
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_set_codec_config_default_hifi) {
+  // Capability advertised by a real sink: 44.1, 48, unlimited bitrate, HiFi
+  // and UHQ v2.
+  uint8_t sink_capability[AVDT_CODEC_SIZE];
+  FillSscInfo(sink_capability, 0x3e);
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  ASSERT_EQ(A2DP_SourceCodecIndex(sink_capability), BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  ASSERT_TRUE(A2DP_IsVendorSourceCodecValid(sink_capability));
+  ASSERT_EQ(codec_config.setCodecConfig(sink_capability, true /* is_capability */,
+                                        codec_info_result),
+            A2DP_SUCCESS);
+
+  // HiFi with the unlimited-bitrate bit copied, nothing else set.
+  const uint8_t expected[] = {9, 0x00, 0xff, 0x75, 0x00, 0x00, 0x00, 0x03, 0x01, 0x0c};
+  for (size_t i = 0; i < sizeof(expected); i++) {
+    EXPECT_EQ(codec_info_result[i], expected[i]) << "byte " << i;
+  }
+  EXPECT_EQ(A2DP_SourceCodecIndex(codec_info_result), BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 48000);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info_result), 24);
+  EXPECT_EQ(A2DP_GetTrackChannelCount(codec_info_result), 2);
+  EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info_result), 192000);
+  EXPECT_EQ(codec_config.getTrackBitRate(), 192000);
+
+  btav_a2dp_codec_config_t config = codec_config.getCodecConfig();
+  EXPECT_EQ(config.sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+  EXPECT_EQ(config.bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24);
+  EXPECT_EQ(config.channel_mode, BTAV_A2DP_CODEC_CHANNEL_MODE_STEREO);
+  EXPECT_EQ(config.codec_specific_1, A2DP_SSC_UHQ_OFF);
+  EXPECT_EQ(codec_config.getAudioBitsPerSample(), 24);
+
+  // The sink allows UHQ v2: 96 kHz and 32-bit are selectable.
+  btav_a2dp_codec_config_t selectable = codec_config.getCodecSelectableCapability();
+  EXPECT_EQ(static_cast<int>(selectable.sample_rate),
+            static_cast<int>(BTAV_A2DP_CODEC_SAMPLE_RATE_44100 | BTAV_A2DP_CODEC_SAMPLE_RATE_48000 |
+                             BTAV_A2DP_CODEC_SAMPLE_RATE_96000));
+  EXPECT_EQ(
+          static_cast<int>(selectable.bits_per_sample),
+          static_cast<int>(BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16 | BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24 |
+                           BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32));
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_uhq_requested_by_codec_specific_1) {
+  SscSourceWithUserConfig codec_config;
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE, A2DP_SSC_UHQ_ON,
+                                   codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0a);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 96000);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info_result), 32);
+  EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info_result), A2DP_SSC_UHQ_BITRATE_HIGH);
+  EXPECT_EQ(codec_config.getTrackBitRate(), A2DP_SSC_UHQ_BITRATE_HIGH);
+
+  btav_a2dp_codec_config_t config = codec_config.getCodecConfig();
+  EXPECT_EQ(config.sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_96000);
+  EXPECT_EQ(config.bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32);
+  EXPECT_EQ(config.codec_specific_1, A2DP_SSC_UHQ_ON);
+  EXPECT_EQ(codec_config.getAudioBitsPerSample(), 32);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_uhq_requested_by_96khz) {
+  SscSourceWithUserConfig codec_config;
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0a);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 96000);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info_result), 32);
+  btav_a2dp_codec_config_t config = codec_config.getCodecConfig();
+  EXPECT_EQ(config.sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_96000);
+  EXPECT_EQ(config.bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32);
+  EXPECT_EQ(config.codec_specific_1, A2DP_SSC_UHQ_ON);
+
+  // Without the unlimited-bitrate bit UHQ v2 is configured alone.
+  ASSERT_EQ(codec_config.Negotiate(0x36, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x02);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_uhq_off_asks_for_default_rule) {
+  SscSourceWithUserConfig codec_config;
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  // A2DP_SSC_UHQ_OFF wins over a 96 kHz sample rate.
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, A2DP_SSC_UHQ_OFF,
+                                   codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0c);
+  EXPECT_EQ(codec_config.getCodecConfig().codec_specific_1, A2DP_SSC_UHQ_OFF);
+
+  // A 48 kHz / 24-bit request means HiFi.
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_48000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0c);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_uhq_not_selected_when_sink_forbids_it) {
+  SscSourceWithUserConfig codec_config;
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  // 0x01: the source must not pick UHQ v2.
+  ASSERT_EQ(codec_config.Negotiate(0x3f, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE, A2DP_SSC_UHQ_ON,
+                                   codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0c);
+  btav_a2dp_codec_config_t config = codec_config.getCodecConfig();
+  EXPECT_EQ(config.sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+  EXPECT_EQ(config.bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_24);
+  EXPECT_EQ(config.codec_specific_1, A2DP_SSC_UHQ_OFF);
+  btav_a2dp_codec_config_t selectable = codec_config.getCodecSelectableCapability();
+  EXPECT_EQ(static_cast<int>(selectable.sample_rate & BTAV_A2DP_CODEC_SAMPLE_RATE_96000), 0);
+  EXPECT_EQ(static_cast<int>(selectable.bits_per_sample & BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32), 0);
+
+  ASSERT_EQ(codec_config.Negotiate(0x3f, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0c);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_16bit_without_hifi_and_on_request) {
+  SscSourceWithUserConfig codec_config;
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  // Sinks without HiFi: 44.1 kHz if offered, else 48 kHz, 16-bit.
+  ASSERT_EQ(codec_config.Negotiate(0x38, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x28);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 44100);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info_result), 16);
+  EXPECT_EQ(codec_config.getCodecConfig().bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16);
+  EXPECT_EQ(codec_config.getCodecConfig().codec_specific_1, A2DP_SSC_UHQ_OFF);
+
+  ASSERT_EQ(codec_config.Negotiate(0x18, BTAV_A2DP_CODEC_SAMPLE_RATE_NONE,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_NONE, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x18);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 48000);
+  EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info_result), 16);
+  EXPECT_EQ(codec_config.getCodecConfig().bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16);
+
+  // A 44.1 kHz or 48 kHz / 16-bit request is honored on a HiFi sink.
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_44100,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16, A2DP_SSC_UHQ_OFF,
+                                   codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x28);
+  ASSERT_EQ(codec_config.Negotiate(0x3e, BTAV_A2DP_CODEC_SAMPLE_RATE_48000,
+                                   BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16, 0, codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x18);
+  EXPECT_EQ(codec_config.getCodecConfig().sample_rate, BTAV_A2DP_CODEC_SAMPLE_RATE_48000);
+  EXPECT_EQ(codec_config.getCodecConfig().bits_per_sample, BTAV_A2DP_CODEC_BITS_PER_SAMPLE_16);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_set_codec_config_limited_bitrate) {
+  // 44.1 and 48 kHz without the unlimited-bitrate bit.
+  uint8_t sink_capability[AVDT_CODEC_SIZE];
+  FillSscInfo(sink_capability, 0x30);
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  ASSERT_EQ(codec_config.setCodecConfig(sink_capability, true /* is_capability */,
+                                        codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x20);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 44100);
+  EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info_result), 128000);
+  EXPECT_EQ(codec_config.getTrackBitRate(), 128000);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_set_codec_config_48khz_only) {
+  uint8_t sink_capability[AVDT_CODEC_SIZE];
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  // Only 48 kHz.
+  FillSscInfo(sink_capability, 0x10);
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+  ASSERT_EQ(codec_config.setCodecConfig(sink_capability, true /* is_capability */,
+                                        codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x10);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 48000);
+  EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info_result), 128000);
+
+  // 48 kHz and unlimited bitrate.
+  FillSscInfo(sink_capability, 0x18);
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+  ASSERT_EQ(codec_config.setCodecConfig(sink_capability, true /* is_capability */,
+                                        codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x18);
+  EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info_result), 48000);
+  EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info_result), 192000);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_set_codec_config_never_sets_unsupported_bits) {
+  uint8_t sink_capability[AVDT_CODEC_SIZE];
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  // Every flag a sink can set (0x01 forbids UHQ v2); the configuration keeps
+  // HiFi and the unlimited-bitrate bit only.
+  FillSscInfo(sink_capability, 0xff);
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+  ASSERT_EQ(codec_config.setCodecConfig(sink_capability, true /* is_capability */,
+                                        codec_info_result),
+            A2DP_SUCCESS);
+  EXPECT_EQ(codec_info_result[9], 0x0c);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_rejects_invalid_capability) {
+  uint8_t codec_info[AVDT_CODEC_SIZE];
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+  memset(codec_info_result, 0, sizeof(codec_info_result));
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  // Truncated element (LOSC one octet short).
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[0] = 8;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Oversized element (LOSC one octet too long).
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[0] = 10;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Wrong vendor ID.
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[3] = 0x76;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(A2DP_SourceCodecIndex(codec_info), BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Wrong codec ID.
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[7] = 0x04;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(A2DP_SourceCodecIndex(codec_info), BTAV_A2DP_CODEC_INDEX_SOURCE_SSC);
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Wrong media type (video).
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[1] = 0x10;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Nonzero reserved bits in the media type.
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[1] = 0x01;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Wrong codec type (SBC).
+  FillSscInfo(codec_info, 0x3e);
+  codec_info[2] = 0x00;
+  EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info));
+  EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS);
+
+  // Flags 0x00 and flags without a UHQ v2, HiFi, 44.1 or 48 kHz bit.
+  const uint8_t no_mode_flags[] = {0x00, 0x08, 0x01, 0xc9, 0x03, 0x0b};
+  for (uint8_t flags : no_mode_flags) {
+    FillSscInfo(codec_info, flags);
+    EXPECT_EQ(A2DP_SourceCodecIndex(codec_info), BTAV_A2DP_CODEC_INDEX_MAX);
+    EXPECT_FALSE(codec_config.setPeerCodecCapabilities(codec_info));
+    EXPECT_FALSE(A2DP_IsVendorSourceCodecValid(codec_info)) << "flags " << static_cast<int>(flags);
+    EXPECT_NE(codec_config.setCodecConfig(codec_info, true, codec_info_result), A2DP_SUCCESS)
+            << "flags " << static_cast<int>(flags);
+  }
+
+  // UHQ v2 as the only mode, but forbidden by 0x01: nothing to configure.
+  SscSourceWithUserConfig uhq_config;
+  EXPECT_NE(uhq_config.Negotiate(0x0b, BTAV_A2DP_CODEC_SAMPLE_RATE_96000,
+                                 BTAV_A2DP_CODEC_BITS_PER_SAMPLE_32, A2DP_SSC_UHQ_ON,
+                                 codec_info_result),
+            A2DP_SUCCESS);
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_rejects_invalid_configuration) {
+  uint8_t codec_info[AVDT_CODEC_SIZE];
+  uint8_t codec_info_result[AVDT_CODEC_SIZE];
+
+  A2dpCodecConfigSscSource codec_config(BTAV_A2DP_CODEC_PRIORITY_DEFAULT);
+
+  // Valid configurations: exactly one of UHQ v2, HiFi, 44.1 or 48 kHz,
+  // optionally the unlimited-bitrate bit.
+  struct {
+    uint8_t flags;
+    int sample_rate;
+    int bits_per_sample;
+  } const valid[] = {{0x20, 44100, 16}, {0x28, 44100, 16}, {0x10, 48000, 16},
+                     {0x18, 48000, 16}, {0x04, 48000, 24}, {0x0c, 48000, 24},
+                     {0x02, 96000, 32}, {0x0a, 96000, 32}};
+  for (const auto& v : valid) {
+    FillSscInfo(codec_info, v.flags);
+    memset(codec_info_result, 0, sizeof(codec_info_result));
+    EXPECT_EQ(codec_config.setCodecConfig(codec_info, false /* is_capability */, codec_info_result),
+              A2DP_SUCCESS)
+            << "flags " << static_cast<int>(v.flags);
+    EXPECT_EQ(codec_info_result[9], v.flags);
+    EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info), v.sample_rate);
+    EXPECT_EQ(A2DP_GetTrackBitsPerSample(codec_info), v.bits_per_sample);
+  }
+
+  // No mode, more than one mode (HiFi with a sample rate, UHQ v2 with HiFi),
+  // legacy UHQ, 32 kHz and the no-UHQ-v2 bit are not accepted in a
+  // configuration.
+  const uint8_t invalid_flags[] = {0x00, 0x08, 0x30, 0x38, 0x24, 0x2c, 0x06, 0x0e, 0x2a,
+                                   0x22, 0x21, 0x01, 0x03, 0x05, 0xa0, 0x60, 0x80, 0x40};
+  for (uint8_t flags : invalid_flags) {
+    FillSscInfo(codec_info, flags);
+    EXPECT_NE(codec_config.setCodecConfig(codec_info, false /* is_capability */, codec_info_result),
+              A2DP_SUCCESS)
+            << "flags " << static_cast<int>(flags);
+    EXPECT_EQ(A2DP_GetTrackSampleRate(codec_info), -1) << "flags " << static_cast<int>(flags);
+    EXPECT_EQ(A2DP_VendorGetBitRateSsc(codec_info), -1) << "flags " << static_cast<int>(flags);
+  }
+}
+
+TEST_F(A2dpCodecConfigTest, ssc_packet_timestamp) {
+  uint8_t codec_info[AVDT_CODEC_SIZE];
+  FillSscInfo(codec_info, 0x28);
+
+  // The encoder writes the RTP timestamp in front of the SSC frame; it
+  // advances by A2DP_SSC_SAMPLES_PER_FRAME per frame.
+  uint32_t expected = 2 * A2DP_SSC_SAMPLES_PER_FRAME;
+  uint8_t data[sizeof(expected)];
+  memcpy(data, &expected, sizeof(expected));
+
+  uint32_t timestamp = 0;
+  EXPECT_TRUE(A2DP_GetPacketTimestamp(codec_info, data, &timestamp));
+  EXPECT_EQ(timestamp, 1728u);
+  EXPECT_FALSE(A2DP_VendorGetPacketTimestampSsc(codec_info, nullptr, &timestamp));
+  EXPECT_FALSE(A2DP_VendorGetPacketTimestampSsc(codec_info, data, nullptr));
 }

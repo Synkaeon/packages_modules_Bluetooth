@@ -81,6 +81,7 @@ static constexpr uint16_t kLhdcV5CompanyId = 0x053A;
 static constexpr uint16_t kLhdcV3CompanyId = 0x053A;
 static constexpr uint16_t kAacEldCompanyId = 0x004C;
 static constexpr uint16_t kAptxAdaptiveCompanyId = 0x00D7;
+static constexpr uint16_t kSscCompanyId = 0x0075;
 
 static constexpr uint16_t kAptxCodecId = 0x0001;
 static constexpr uint16_t kAptxHdCodecId = 0x0024;
@@ -90,6 +91,7 @@ static constexpr uint16_t kLhdcV5CodecId = 0x4C35;
 static constexpr uint16_t kLhdcV3CodecId = 0x4C33;
 static constexpr uint16_t kAacEldCodecId = 0x8001;
 static constexpr uint16_t kAptxAdaptiveCodecId = 0x00AD;
+static constexpr uint16_t kSscCodecId = 0x0103;
 
 /// Standardized codec identifiers.
 ///
@@ -119,6 +121,7 @@ enum class CodecId : uint64_t {
   LHDCV3 = VendorCodecId(kLhdcV3CompanyId, kLhdcV3CodecId),
   AAC_ELD = VendorCodecId(kAacEldCompanyId, kAacEldCodecId),
   APTX_ADAPTIVE = VendorCodecId(kAptxAdaptiveCompanyId, kAptxAdaptiveCodecId),
+  SSC = VendorCodecId(kSscCompanyId, kSscCodecId),
 };
 
 /// Parse the standardized codec identifier from the Media Codec Capabilities.

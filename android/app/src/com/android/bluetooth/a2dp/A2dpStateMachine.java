@@ -647,7 +647,8 @@ final class A2dpStateMachine extends StateMachine {
             }
         }
 
-        if (isConnected() && !sameSelectableCodec(prevCodecStatus, mCodecStatus)) {
+        boolean firstOnLink = mA2dpService.sscCodecStatusUpdated(mDevice, mCodecStatus);
+        if (isConnected() && (firstOnLink || !sameSelectableCodec(prevCodecStatus, mCodecStatus))) {
             // Remote selectable codec could be changed if codec config changed
             // in connected state, we need to re-check optional codec status
             // for this codec change event.
